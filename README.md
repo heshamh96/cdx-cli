@@ -9,7 +9,13 @@ Google Drive and OneDrive as ordinary folders on Linux and macOS, from one comma
 
 Prefer windows and buttons? [Cloud-Drive-X](https://github.com/heshamh96/Cloud-Drive-X) is the desktop app built on cdx.
 
-> **Status: early development.** Sign-in with real accounts is still being tested. Keep a backup of important files.
+> **First release.** Keep a backup of important files. Until Google has finished its review, it shows a warning page when you sign in, and only a limited number of people can.
+
+## Install
+
+- **Homebrew**, on Mac and Linux: `brew install meta-thinking/tap/cdx`
+- **Flatpak:** `flatpak install https://heshamh96.github.io/cdx-cli/cdx.flatpakref`, then run it as `flatpak run net.meta_thinking.cdx`
+- Or a single program from [Releases](https://github.com/heshamh96/cdx-cli/releases/latest).
 
 ## Use
 
