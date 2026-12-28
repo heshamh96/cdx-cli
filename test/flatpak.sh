@@ -14,7 +14,7 @@ mount | grep -F "$MNT"                       # visible outside the sandbox
 [ "$(cat "$MNT/f")" = hello ]
 echo new > "$MNT/n"; sleep 8; [ "$(cat "$CLOUD/n")" = new ]
 run free local: ; run ls local: | grep online
-"$HOME/.local/share/nautilus/scripts/cdx/Always keep on this device" "$MNT/f"
+"$HOME/.local/share/nautilus/scripts/cdx/Always Keep on This Device" "$MNT/f"
 sleep 3; run ls local:f | grep kept
 run autostart local on; grep "flatpak" ~/.config/systemd/user/cdx-local.service
 run down; ! mount | grep -F "$MNT"

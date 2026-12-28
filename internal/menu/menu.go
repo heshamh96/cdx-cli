@@ -3,6 +3,7 @@ package menu
 
 import (
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,16 +12,19 @@ import (
 	"strings"
 )
 
-type Action struct{ ID, Label string }
+type Action struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
 
 var Actions = []Action{
-	{"download", "Make available offline"},
-	{"free", "Free up space"},
-	{"keep", "Always keep on this device"},
-	{"unkeep", "Stop keeping on this device"},
-	{"link", "Copy sharing link"},
-	{"copy", "Copy to another drive..."},
-	{"delete", "Delete from this device and the cloud..."},
+	{"download", "Make Available Offline"},
+	{"free", "Free Up Space"},
+	{"keep", "Always Keep on This Device"},
+	{"unkeep", "Stop Keeping on This Device"},
+	{"link", "Copy Sharing Link"},
+	{"copy", "Copy to Another Drive..."},
+	{"delete", "Delete from This Device and the Cloud..."},
 }
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
@@ -35,6 +39,9 @@ func shell(cmd []string, id string) string {
 
 //go:embed markers.py
 var markers string
+
+//go:embed menu.py
+var nautilusMenu string
 
 // icons are the markers' pictures.
 var icons = map[string]string{
@@ -64,7 +71,8 @@ func files(home string, cmd []string, nautilusPython bool) []file {
 	share := []string{".local", "share"}
 	at := func(p ...string) []string { return append(append([]string{}, share...), p...) }
 	if nautilusPython {
-		add(0o644, nautilusExtension(cmd), at("nautilus-python", "extensions", "cdx.py")...)
+		add(0o644, spec(cmd), at("cdx", "menu.json")...)
+		add(0o644, nautilusMenu, at("nautilus-python", "extensions", "cdx.py")...)
 	}
 	// Each file manager loads these only if its Python support is installed.
 	for dir, fm := range map[string]string{"nautilus-python": "Nautilus", "nemo-python": "Nemo", "caja-python": "Caja"} {
@@ -115,6 +123,17 @@ func Off(home string) error { return remove(home, nil) }
 
 func remove(home string, except map[string]bool) error {
 	var errs []error
+	// Scripts are shown by file name, so those with an earlier one would stay.
+	for _, dir := range []string{".config/caja/scripts/cdx", ".local/share/nautilus/scripts/cdx"} {
+		dir = filepath.Join(home, filepath.FromSlash(dir))
+		olds, _ := os.ReadDir(dir)
+		for _, o := range olds {
+			if f := filepath.Join(dir, o.Name()); !except[f] {
+				_ = os.Remove(f)
+			}
+		}
+		_ = os.Remove(dir)
+	}
 	for _, np := range []bool{true, false} {
 		for _, f := range files(home, nil, np) {
 			if except[f.path] {
@@ -141,45 +160,10 @@ func Installed(home string) bool {
 	return false
 }
 
-// nautilusExtension shows the menu only inside cdx drives.
-func nautilusExtension(cmd []string) string {
-	var items, py []string
-	for _, a := range Actions {
-		items = append(items, fmt.Sprintf("(%q, %q)", a.ID, a.Label))
-	}
-	for _, c := range cmd {
-		py = append(py, fmt.Sprintf("%q", c))
-	}
-	return `import json, os, subprocess
-from gi.repository import GObject, Nautilus
-
-CMD = [` + strings.Join(py, ", ") + `]
-ACTIONS = [` + strings.Join(items, ", ") + `]
-
-
-def drives():
-    try:
-        with open(os.path.expanduser("~/.config/cdx/state.json")) as f:
-            return [a["mountpoint"] for a in json.load(f)["accounts"]]
-    except (OSError, ValueError, KeyError):
-        return []
-
-
-class CdxMenu(GObject.GObject, Nautilus.MenuProvider):
-    def get_file_items(self, *args):
-        paths = [f.get_location().get_path() for f in args[-1]]
-        roots = drives()
-        if not paths or not all(p and any(p == r or p.startswith(r + "/") for r in roots) for p in paths):
-            return []
-        top = Nautilus.MenuItem(name="Cdx::top", label="cdx")
-        sub = Nautilus.Menu()
-        top.set_submenu(sub)
-        for action, label in ACTIONS:
-            item = Nautilus.MenuItem(name="Cdx::" + action, label=label)
-            item.connect("activate", lambda _, a=action: subprocess.Popen(CMD + ["menu", "run", a] + paths))
-            sub.append_item(item)
-        return [top]
-`
+// spec tells the GNOME Files add-on what to show and run.
+func spec(cmd []string) string {
+	b, _ := json.Marshal(map[string]any{"cmd": cmd, "actions": Actions})
+	return string(b) + "\n"
 }
 
 var xml = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")

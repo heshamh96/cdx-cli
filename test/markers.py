@@ -48,3 +48,31 @@ if threading.active_count() > 1:
     sys.exit("uses a thread, which file managers never let run")
 if got != want:
     sys.exit(f"marks are {got}, want {want}")
+
+# The menu of GNOME Files, next to those markers.
+class MenuItem:
+    def __init__(self, name, label):
+        self.id, self.label = name.removeprefix("Cdx::"), label
+
+    def connect(self, _, run):
+        self.run = run
+
+nautilus = sys.modules["gi.repository.Nautilus"]
+nautilus.MenuItem, nautilus.MenuProvider = MenuItem, type("MenuProvider", (), {})
+sys.modules["cdx_markers"] = markers
+spec = importlib.util.spec_from_file_location("menu", os.path.join(os.path.dirname(__file__), "..", "internal", "menu", "menu.py"))
+menu = importlib.util.module_from_spec(spec)
+try:
+    spec.loader.exec_module(menu)
+except FileNotFoundError:
+    sys.exit(0)  # copied elsewhere without it
+menu.HOME = markers.HOME
+menu.load = lambda p, load=menu.load: load(p) if p != menu.MENU else {"cmd": [], "actions": [{"id": i, "label": i} for i in ("download", "free", "keep", "unkeep")]}
+def shown(*names):
+    return [i.id for i in menu.CdxMenu().get_file_items([File(n) for n in names])]
+for name, mark in want.items():
+    ids = ["free", "keep"] if mark == "local" else ["download", "free", "keep"]
+    if shown(name) != ids:
+        sys.exit(f"the menu of {name} has {shown(name)}, want {ids}")
+if shown(*want) != ["download", "free", "keep"] or shown("") != []:
+    sys.exit("the menu of several files, or of the drive, is wrong")

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -311,7 +312,48 @@ func readMeta(p string) *meta {
 
 func (d *Drive) meta(p string) *meta {
 	_, root := d.roots()
-	return readMeta(filepath.Join(root, filepath.FromSlash(p)))
+	m := readMeta(filepath.Join(root, filepath.FromSlash(p)))
+	// rclone writes it down only some time after the file was closed.
+	if m != nil && !m.Dirty && d.cache != nil && m.present() < m.Size {
+		if n := d.have(p); n > m.present() {
+			m.Rs = []struct{ Pos, Size int64 }{{0, n}}
+		}
+	}
+	return m
+}
+
+// complete tells whether every file in a folder is here, as far as is known
+// without asking online.
+func (d *Drive) complete(dir *vfs.Dir) bool {
+	type known struct {
+		read  time.Time
+		items map[string]vfs.Node
+	}
+	look := func(dir *vfs.Dir) (k known) {
+		read, ok1 := peek[time.Time](dir, "read")
+		items, ok2 := peek[map[string]vfs.Node](dir, "items")
+		if ok1 && ok2 {
+			k = known{read, maps.Clone(items)}
+		}
+		return k
+	}
+	mu := (*sync.RWMutex)(unsafe.Pointer(reflect.ValueOf(dir).Elem().FieldByName("mu").UnsafeAddr()))
+	mu.RLock()
+	k := look(dir)
+	mu.RUnlock()
+	if k.read.IsZero() || len(k.items) == 0 {
+		return false
+	}
+	for _, n := range k.items {
+		if sub, ok := n.(*vfs.Dir); ok {
+			if !d.complete(sub) {
+				return false
+			}
+		} else if s := d.fileStatus(n.Path(), n.Size()); s != "local" && s != "uploading" {
+			return false
+		}
+	}
+	return true
 }
 
 func (d *Drive) walkCache(dir string, fn func(p string, m *meta)) {
@@ -367,6 +409,12 @@ func (d *Drive) dirStatus(p string) string {
 	return s
 }
 
+func (d *Drive) isComplete(p string) bool {
+	n, err := d.vfs.Stat(p)
+	dir, ok := n.(*vfs.Dir)
+	return err == nil && ok && d.complete(dir)
+}
+
 func (d *Drive) List(p string) ([]Entry, error) {
 	if d.native != nil {
 		out, err := d.native.list(context.Background(), p)
@@ -394,7 +442,9 @@ func (d *Drive) List(p string) ([]Entry, error) {
 		e := Entry{Path: full, Dir: i.IsDir(), ModTime: i.ModTime(), Kept: a.IsKept(full)}
 		e.Wanted = !e.Kept && a.IsFetched(full)
 		if e.Dir {
-			e.Status = d.dirStatus(full)
+			if e.Status = d.dirStatus(full); e.Status == "partial" && d.isComplete(full) {
+				e.Status = "local"
+			}
 		} else {
 			e.Size = i.Size()
 			e.Status = d.fileStatus(full, e.Size)

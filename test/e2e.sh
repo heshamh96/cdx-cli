@@ -67,6 +67,7 @@ t_keep() {
   "$CDX" download d:once | grep -q "is being downloaded" || fail download
   wait_for 40 '[ "$(status_of once/in/2)" = local ]'; wait_for 20 '! grep -q "\"fetch\"" "$CDX_HOME/state.json"'
   "$CDX" --json ls d:once/1 | grep -q '"kept":false,"wanted":false' || fail "a file asked for once is kept: $("$CDX" --json ls d:once/1)"
+  wait_for 20 '"$CDX" ls d: | grep once | grep -q ^local'
   # Freeing a folder frees what is deep in it.
   "$CDX" free d:once | grep -q "from 2 files" || fail "free a folder"
   [ "$(status_of once/in/2)" = online ] || fail "still here"
@@ -273,10 +274,10 @@ t_menu() {
   "$CDX" menu status | grep -q "are on" || fail "sign-in should add the menu"
   if [ "$(uname)" = Darwin ]; then
     for w in "$HOME/Library/Services/"*.workflow/Contents/*; do plutil -lint "$w" >/dev/null || fail "bad $w"; done
-    plutil -extract actions.0.action.ActionParameters.COMMAND_STRING raw "$HOME/Library/Services/cdx Free up space.workflow/Contents/document.wflow" > "$HOMEDIR/s" || fail script
+    plutil -extract actions.0.action.ActionParameters.COMMAND_STRING raw "$HOME/Library/Services/cdx Free Up Space.workflow/Contents/document.wflow" > "$HOMEDIR/s" || fail script
     sh "$HOMEDIR/s" "$MNT/"*.txt | grep -q "Freed 3" || fail "menu action"
   else
-    "$HOME/.local/share/nautilus/scripts/cdx/Free up space" "$MNT/"*.txt | grep -q "Freed 3" || fail "menu action"
+    "$HOME/.local/share/nautilus/scripts/cdx/Free Up Space" "$MNT/"*.txt | grep -q "Freed 3" || fail "menu action"
     [ -f "$HOME/.local/share/kio/servicemenus/cdx.desktop" ] || fail kde
     [ -s "$HOME/.local/share/icons/hicolor/scalable/emblems/emblem-cdx-online.svg" ] || fail "marker icons"
     for m in nautilus nemo caja; do python3 -m py_compile "$HOME/.local/share/$m-python/extensions/cdx_markers.py" || fail "$m markers"; done

@@ -4,6 +4,7 @@ from urllib.parse import quote
 from gi.repository import Gio, GLib, GObject, @FM@
 
 HOME = os.path.expanduser("~/.config/cdx")
+ENTRIES = {}  # (account, folder) -> {file name: what the drive says}, also for the menu
 
 
 def accounts():
@@ -36,7 +37,9 @@ def listing(name, folder, done):
             body.splice_finish(result)
             head, _, text = body.steal_as_bytes().get_data().partition(b"\r\n\r\n")
             entries = json.loads(text) if head.split()[1:2] == [b"200"] else None
-            marks = {os.path.basename(e["path"]): "local" if e["status"] in ("local", "uploading") else "online" for e in entries or []}
+            known = {os.path.basename(e["path"]): e for e in entries or []}
+            marks = {b: "local" if e["status"] in ("local", "uploading") else "online" for b, e in known.items()}
+            ENTRIES[name, folder] = known
         except (GLib.Error, ValueError, KeyError, TypeError):
             marks = {}
         done(marks)
@@ -90,3 +93,4 @@ class CdxMarkers(GObject.GObject, @FM@.InfoProvider):
         if not files:
             self.shown.pop(key, None)
             self.folders.pop(key, None)
+            ENTRIES.pop(key, None)

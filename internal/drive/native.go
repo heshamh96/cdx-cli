@@ -42,6 +42,7 @@ type native struct {
 	idx    *index
 	leave  map[string]bool // still to be freed; under mu
 	look   chan struct{}   // asks for a check of what changed online
+	hurry  hurry
 
 	mu      sync.Mutex
 	local   map[string]time.Time // files on this Mac: when they arrived
@@ -198,6 +199,19 @@ func oldCache(name string) (dirty bool) {
 	return dirty
 }
 
+// register makes the app around the helper known to macOS again.
+func register(helper string) {
+	contents := filepath.Dir(filepath.Dir(helper))
+	part := filepath.Join(contents, "PlugIns", "CdxFiles.appex")
+	const ls = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+	for _, c := range [][]string{{"pluginkit", "-r", part}, {ls, "-u", filepath.Dir(contents)}, {ls, "-f", "-R", "-trusted", filepath.Dir(contents)}, {"pluginkit", "-a", part}} {
+		if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil {
+			fs.Errorf(nil, "cdx: %v: %v %s", c, err, out)
+		}
+	}
+	time.Sleep(3 * time.Second)
+}
+
 // Attach shows the drive under Locations. ok is false if it has to be mounted.
 func (d *Drive) Attach(helper string, a *state.Account, label string) (ok bool, err error) {
 	if helper == "" || oldCache(a.Name) {
@@ -208,7 +222,13 @@ func (d *Drive) Attach(helper string, a *state.Account, label string) (ok bool, 
 		return false, err
 	}
 	n := &native{d: d, helper: helper, idx: idx, local: map[string]time.Time{}, asked: map[string]time.Time{}, busy: map[string]int{}, leave: map[string]bool{}, stale: newQueue(), all: newQueue(), look: make(chan struct{}, 1)}
-	if n.path, err = runHelper(helper, "add", a.Name, label); err != nil {
+	n.path, err = runHelper(helper, "add", a.Name, label)
+	if err != nil && strings.Contains(err.Error(), "NSFileProviderErrorDomain -2001") {
+		// macOS sometimes loses track of the app when it is replaced.
+		register(helper)
+		n.path, err = runHelper(helper, "add", a.Name, label)
+	}
+	if err != nil {
 		return false, errors.Join(err, idx.db.Close())
 	}
 	d.native = n
@@ -265,6 +285,7 @@ func (n *native) push(q *queue, ids ...string) {
 // watch lists folders again when something changed online.
 func (n *native) watch(ctx context.Context) {
 	go n.badges(ctx)
+	go n.hurry.connect(ctx, n.d.Name)
 	n.signal()
 	if err := n.askHere(); err != nil {
 		fs.Errorf(nil, "cdx: %v", err)
@@ -342,6 +363,7 @@ func (n *native) relist(ctx context.Context, ids []string) {
 		slot <- struct{}{}
 		g.Go(func() {
 			defer func() { <-slot }()
+			n.hurry.yield(ctx)
 			c, err := n.refresh(ctx, id)
 			if err != nil && ctx.Err() == nil && !gone(err) {
 				fs.Errorf(nil, "cdx: refresh: %v", err)
@@ -447,7 +469,7 @@ func (n *native) refresh(ctx context.Context, id string) (bool, error) {
 	if k == nil {
 		return false, os.ErrNotExist
 	}
-	es, err := n.d.fs.List(ctx, p)
+	es, err := n.cloud(ctx).List(ctx, p)
 	if err != nil {
 		if gone(err) {
 			n.idx.mu.Lock()
@@ -489,7 +511,7 @@ func (n *native) stat(ctx context.Context, k *node) (fs.Object, *node, error) {
 	n.idx.mu.Lock()
 	p := n.idx.path(k)
 	n.idx.mu.Unlock()
-	o, err := n.d.fs.NewObject(ctx, p)
+	o, err := n.cloud(ctx).NewObject(ctx, p)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1253,6 +1275,9 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
 	}
 	var from int64
 	var x *tracked
+	began := time.Now()
+	since := func() time.Duration { return time.Since(began).Round(time.Millisecond) }
+	var known, opened time.Duration
 	defer func() {
 		var done int64
 		if x != nil {
@@ -1271,15 +1296,17 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
 			panic(http.ErrAbortHandler)
 		}
 	}()
-	o, k, err := n.stat(ctx, k)
+	hctx, over := n.hurry.begin(ctx)
+	defer over()
+	o, k, err := n.stat(hctx, k)
 	if err != nil {
 		return err
 	}
+	known = since()
 	size, ver := o.Size(), url.QueryEscape(k.Ver)
 	if at, e := strconv.ParseInt(q.Get("from"), 10, 64); e == nil && at > 0 && at <= size && q.Get("ver") == ver {
 		from = at
 	}
-	fs.Logf(nil, "cdx: sending %s from %d of %d (asked from %q, same version %v)", p, from, size, q.Get("from"), q.Get("ver") == ver)
 	x = n.d.track.start(p, "down", size)
 	x.set(from)
 	var body io.Reader = strings.NewReader("")
@@ -1318,12 +1345,14 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
 	w.Header().Set("X-Ver", ver)
 	w.Header().Set("X-From", strconv.FormatInt(from, 10))
 	w.Header().Set("Content-Length", strconv.FormatInt(size-from, 10))
-	x.sent = true
+	x.sent, opened = true, since()
+	over()
 	if c, err := io.Copy(w, body); err != nil {
 		return err
 	} else if c != size-from {
 		return io.ErrUnexpectedEOF
 	}
+	fs.Logf(nil, "cdx: sent %s from %d of %d in %v (found after %v, opened after %v)", p, from, size, since(), known, opened)
 	n.arrived(k.ID)
 	n.mu.Lock()
 	delete(n.asked, k.ID)
@@ -1367,7 +1396,9 @@ func (n *native) children(r *http.Request) (*page, error) {
 		if _, err := n.need(id); err != nil {
 			return nil, err
 		}
-		if _, err := n.refresh(r.Context(), id); err != nil {
+		ctx, over := n.hurry.begin(r.Context())
+		defer over()
+		if _, err := n.refresh(ctx, id); err != nil {
 			return nil, err
 		}
 	}

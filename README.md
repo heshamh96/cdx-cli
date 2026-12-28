@@ -65,9 +65,9 @@ Every path can be `account:path` or a real path inside the drive folder. Add `--
 
 ## Right-click menu
 
-Signing in adds cdx actions to your file manager: free up space, keep on this device, copy sharing link, copy to another drive, and delete from this device and the cloud. Turn them off with `cdx menu off`.
+Signing in adds cdx actions to your file manager: make available offline, free up space, keep on this device, copy sharing link, copy to another drive, and delete from this device and the cloud. Turn them off with `cdx menu off`.
 
-- **GNOME Files**: under *cdx* if `nautilus-python` is installed, otherwise under *Scripts*.
+- **GNOME Files**: in the right-click menu if `nautilus-python` is installed, otherwise under *Scripts*.
 - **Dolphin, Nemo and Caja**: in the right-click menu.
 - **Finder**: in the right-click menu when Cloud-Drive-X is installed, otherwise under *Quick Actions* or *Services*.
 
