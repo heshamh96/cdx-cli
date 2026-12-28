@@ -209,7 +209,11 @@ func deletePaths(paths []string) (string, error) {
 func confirmDelete(paths []string) (bool, error) {
 	what := fmt.Sprintf("%d items", len(paths))
 	if len(paths) == 1 {
-		what = "“" + filepath.Base(paths[0]) + "”"
+		_, rel, err := target(paths[0])
+		if err != nil {
+			return false, err
+		}
+		what = "“" + filepath.Base(rel) + "”"
 	}
 	title, text := "Delete "+what+"?", "This deletes it from this device and from the cloud. You can restore it from the trash online."
 	if len(paths) > 1 {
