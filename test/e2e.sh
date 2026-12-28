@@ -167,6 +167,53 @@ t_copy() {
   "$CDX" copy -r d:p d:p/sub 2>&1 | grep -q "into itself" || fail recursion
   "$CDX" copy d:f typo:x 2>&1 | grep -q "no account" || fail "typo made a local folder"
 }
+t_migrate() {
+  local C2="$HOMEDIR/cloud2" pid part a b id; mkdir -p "$C2" "$CLOUD/p/sub/deep" "$CLOUD/p/empty"
+  head -c 30000000 /dev/urandom > "$CLOUD/p/big.bin"; echo 1 > "$CLOUD/p/1"; echo 2 > "$CLOUD/p/sub/deep/2"; : > "$CLOUD/p/zero"; echo f > "$CLOUD/f"
+  export CDX_DEV_RATE=2500000; start
+  "$CDX" login local --name e --root "$C2" --folder "$HOMEDIR/two" >/dev/null || fail login2
+  trap '"$CDX" down >/dev/null 2>&1' EXIT
+  state() { "$CDX" --json migrate status | grep -o '"state":"[a-z]*"' | tail -1; }
+  "$CDX" migrate d:p e:in 2>&1 | grep -q "migrate -r" || fail "folder without -r"
+  "$CDX" migrate -r d:p d:x 2>&1 | grep -q "same drive" || fail "same drive"
+  "$CDX" migrate -r "$CLOUD/p" e: 2>&1 | grep -q "between two drives" || fail "from this computer"
+  "$CDX" migrate -r --delete-source d:p e: </dev/null 2>&1 | grep -q -- "--yes" || fail "should ask before deleting"
+  "$CDX" migrate -r -b d:p e:in | grep -q "background" || fail start
+  "$CDX" migrate -r -b d:p e:in 2>&1 | grep -q "already exists" || fail "same move twice"
+  # Killed in the middle of the large file, it goes on where it was.
+  wait_for 20 '[ "$(cat "$C2.parts"/* 2>/dev/null | wc -c)" -gt 3000000 ]'; part=$(ls "$C2.parts"/*)
+  "$CDX" activity e | grep -q "moving d:p here" || fail "not in the activity: $("$CDX" activity)"
+  "$CDX" logout d 2>&1 | grep -q "part of a move" || fail "signed out during a move"
+  pid=$(ps -axo pid=,command= | grep "[s]erve e" | grep -F "$CDX" | awk '{print $1}' | head -1)
+  for p in $(ps -axo pid=,command= | grep "[s]erve e$" | awk '{print $1}'); do
+    if [ "$(uname)" = Linux ]; then tr '\0' '\n' < /proc/$p/environ | grep -qxF "CDX_HOME=$CDX_HOME" && pid=$p; else ps eww -o command= -p "$p" | grep -qF "CDX_HOME=$CDX_HOME" && pid=$p; fi
+  done
+  kill -9 "$pid"; sleep 0.5; a=$(wc -c < "$part")
+  "$CDX" migrate status | grep -q "Waits for its drive" || fail "not shown as stopped"
+  (umount -f "$HOMEDIR/cdx-two" || fusermount3 -uz "$HOMEDIR/cdx-two") >/dev/null 2>&1
+  "$CDX" up e >/dev/null || fail "up again"; sleep 0.7; b=$(wc -c < "$part"); [ "$b" -ge "$a" ] || fail "STARTED THE FILE AGAIN ($a, $b)"
+  # Without a connection it waits, and goes on by itself.
+  touch "$C2.offline"; wait_for 20 '[ "$(state)" = "\"state\":\"waiting\"" ]'; a=$(wc -c < "$part")
+  "$CDX" migrate status | grep -q "internet connection" || fail "no reason given"
+  rm "$C2.offline"; wait_for 80 '[ "$(wc -c < "$part" 2>/dev/null || echo 99999999)" -gt "$a" ]'
+  id=$("$CDX" --json migrate status | grep -o '"id":"[^"]*"' | cut -d'"' -f4)
+  "$CDX" migrate pause "$id" >/dev/null || fail pause; [ "$(state)" = '"state":"paused"' ] || fail "not paused"
+  "$CDX" migrate continue "$id" >/dev/null || fail continue
+  wait_for 80 '[ "$(state)" = "\"state\":\"done\"" ]'
+  diff -r "$CLOUD/p" "$C2/in/p" || fail "NOT THE SAME"; [ -d "$C2/in/p/empty" ] || fail "empty folder missing"
+  [ -z "$(ls "$C2.parts")" ] || fail "parts left behind"
+  "$CDX" migrate status | grep -q "4 of 4 files" || fail "wrong count: $("$CDX" migrate status)"
+  "$CDX" migrate cancel "$id" >/dev/null; [ -z "$(ls "$CDX_HOME/moves")" ] || fail "journal stayed"
+  # Different files stay as they are, on both sides.
+  echo other > "$C2/in/p/1"; "$CDX" migrate -r --delete-source -y d:p e:in > "$HOMEDIR/out" 2>&1 && fail "a clash is no success"
+  grep -q "different file with this name" "$HOMEDIR/out" || fail "no clash warning: $(cat "$HOMEDIR/out")"
+  [ "$(cat "$C2/in/p/1" "$CLOUD/p/1" | tr '\n' ' ')" = "other 1 " ] || fail "LOST A DIFFERENT FILE"
+  [ ! -e "$CLOUD/p/big.bin" ] && [ ! -e "$CLOUD/p/sub" ] || fail "originals not deleted"
+  cmp "$C2/in/p/sub/deep/2" <(echo 2) || fail "LOST A FILE"
+  "$CDX" migrate -y --delete-source --overwrite d:p/1 e:in/p >/dev/null || fail "one file"
+  [ "$(cat "$C2/in/p/1")" = 1 ] && [ ! -e "$CLOUD/p/1" ] || fail "single file"
+  "$CDX" migrate -r -b d: e:all >/dev/null; wait_for 20 '[ "$(cat "$C2/all/f" 2>/dev/null)" = f ]' # a whole drive
+}
 t_menu() {
   echo hi > "$CLOUD/here"; echo hi > "$CLOUD/it's a \"file\".txt"; start; cat "$MNT/"*.txt >/dev/null; sleep 6
   "$CDX" menu status | grep -q "are on" || fail "sign-in should add the menu"
@@ -227,7 +274,7 @@ run() {
   trap '"$CDX" down d >/dev/null 2>&1' EXIT
   "t_$1"
 }
-tests=${TESTS:-"free open_file write keep rename limit restart versions delete logout signin mirror copy menu busy activity errors"}
+tests=${TESTS:-"free open_file write keep rename limit restart versions delete logout signin mirror copy migrate menu busy activity errors"}
 case $tests in *versions*) command -v go >/dev/null && for v in 0.1.0 0.2.0; do (cd "$HERE/.." && CGO_ENABLED=0 go build -ldflags "-X main.version=$v" -o "$BASE/cdx-$v" .) || exit 1; done ;; esac
 for t in $tests; do ( run "$t" ) > "$BASE/$t.log" 2>&1 & eval "p_$t=$!"; done
 bad=0

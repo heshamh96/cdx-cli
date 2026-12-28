@@ -198,6 +198,9 @@ func newRoot() *cobra.Command {
 		if _, err := pick(args); err != nil {
 			return err
 		}
+		if err := inMove(n); err != nil {
+			return err
+		}
 		if service.Running(n) {
 			var s drive.Status
 			if err := service.Call(n, "GET", "/status", "", &s); err != nil {
@@ -238,6 +241,7 @@ func newRoot() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		forgetMoves(n)
 		text := "Signed out of " + n
 		if left != "" {
 			text += "\nFiles that may not be online yet were kept in " + left
@@ -504,6 +508,7 @@ func newRoot() *cobra.Command {
 	}}
 	serve := &cobra.Command{Use: "serve <account>", Short: "Run a drive in the foreground (used by autostart)", Args: cobra.ExactArgs(1), RunE: func(_ *cobra.Command, args []string) error {
 		menuRefresh()
+		drive.Notify = notify
 		return service.Serve(args[0])
 	}}
 
@@ -513,6 +518,6 @@ func newRoot() *cobra.Command {
 		each("sync", "Check for work now", "%s is checking", func(n string) error { return service.Call(n, "POST", "/sync", "", nil) }),
 		pathCmd("keep", "Always keep a file or folder on this device", simple("/keep", "%s will stay on this device")),
 		pathCmd("unkeep", "Stop always keeping a file or folder", simple("/unkeep", "%s may now be removed locally when space is needed")),
-		link, del, cp, menuCmd(), mirror, limit, auto, open, serve)
+		link, del, cp, migrateCmd(), menuCmd(), mirror, limit, auto, open, serve)
 	return root
 }

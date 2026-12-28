@@ -54,22 +54,11 @@ func (p place) String() string {
 	return p.account.Name + ":" + p.path
 }
 
-// open returns the folder at p. Google Docs only exist online, so they are
-// exported as Office files; the links shown in the drive folder would be
-// useless anywhere else.
 func (p place) open(ctx context.Context) (fs.Fs, error) {
-	root := p.path
-	if a := p.account; a != nil {
-		switch a.Provider {
-		case "local":
-			root = path.Join(a.Root, p.path)
-		case "google":
-			root = a.Name + ",export_formats='docx,xlsx,pptx,svg':" + p.path
-		default:
-			root = a.Name + ":" + p.path
-		}
+	if p.account == nil {
+		return fs.NewFs(ctx, p.path)
 	}
-	return fs.NewFs(ctx, root)
+	return drive.Place(ctx, p.account, p.path)
 }
 
 type copyResult struct {
@@ -142,6 +131,7 @@ func copyTo(ctx context.Context, from, into string, recursive, overwrite, progre
 	// Files already copied are skipped, so an interrupted copy can be repeated.
 	// A different file with the same name is an error unless overwriting.
 	ci.Immutable = !overwrite
+	ci.LowLevelRetries = 300 // rides out about ten minutes without a connection
 	stats := accounting.Stats(ctx)
 	if progress {
 		stop := make(chan struct{})

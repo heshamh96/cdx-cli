@@ -29,7 +29,7 @@ func activities(args []string) ([]activityView, error) {
 	for i, a := range as {
 		v := &out[i]
 		v.Provider, v.Email = a.Provider, a.Email
-		v.Activity = drive.Activity{Name: a.Name, Transfers: []drive.Transfer{}, Recent: []drive.Transfer{}}
+		v.Activity = drive.Activity{Name: a.Name, Transfers: []drive.Transfer{}, Recent: []drive.Transfer{}, Moves: []drive.Job{}}
 		v.Running = service.Running(a.Name) && service.Call(a.Name, "GET", "/activity", "", &v.Activity) == nil
 	}
 	return out, nil
@@ -49,6 +49,11 @@ func describe(vs []activityView) string {
 		}
 		for _, t := range v.Transfers {
 			fmt.Fprintf(&b, "%s: %s %s, %s of %s\n", v.Name, word[t.Direction], t.Path, size(t.Done), size(t.Size))
+		}
+		for _, j := range v.Moves {
+			if !j.Finished() {
+				fmt.Fprintf(&b, "%s: moving %s here, %s\n", v.Name, j.From, progressLine(&j))
+			}
 		}
 		if v.Waiting > 0 {
 			fmt.Fprintf(&b, "%s: %d more waiting\n", v.Name, v.Waiting)
@@ -90,7 +95,14 @@ func activityCmd() *cobra.Command {
 			if !watch || os.Getppid() != parent {
 				return nil
 			}
-			time.Sleep(time.Second)
+			// Often enough for bars that move evenly, but only while they move.
+			wait := time.Second
+			for _, v := range vs {
+				if len(v.Transfers) > 0 {
+					wait = 250 * time.Millisecond
+				}
+			}
+			time.Sleep(wait)
 		}
 	}}
 	c.Flags().BoolVarP(&watch, "watch", "w", false, "keep showing changes")

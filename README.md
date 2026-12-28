@@ -26,6 +26,7 @@ cdx limit google 20G        # least recently used files are freed above this
 cdx mirror add onedrive:Docs ~/Docs-offline
 cdx copy google:report.pdf onedrive:Work      # between drives
 cdx copy -r google:Photos onedrive:Backup     # a whole folder
+cdx migrate -r google:Archive onedrive:       # very large folders, in the background
 cdx autostart google on
 ```
 
@@ -37,6 +38,17 @@ Drives are named after the account, so several accounts are easy to tell apart a
 ```
 
 Every path can be `account:path` or a real path inside the drive folder. Add `--json` to any command for scripts.
+
+## Moving very large folders
+
+`cdx migrate -r <folder> <target folder>` brings a folder from one drive to another, however large it is and however small this device's disk:
+
+- The files go straight through memory. Nothing is stored on this device, but everything passes through your internet connection.
+- It runs in the background. Follow it with `cdx migrate status`, and use `pause`, `continue` and `cancel` with its number.
+- Without a connection it waits. After a restart it continues, also in the middle of a file.
+- Every file is checked with the checksum of the drive it arrives in.
+- The originals stay. With `--delete-source`, each one goes to the trash of its drive after its copy was checked. Google Docs always stay, because the copy is an Office file.
+- Google Drive takes at most 750 GB of uploads a day. A larger move waits and continues by itself.
 
 ## Right-click menu
 

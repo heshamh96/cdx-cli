@@ -27,6 +27,7 @@ type Activity struct {
 	Transfers []Transfer `json:"transfers"`
 	Recent    []Transfer `json:"recent"`  // newest first
 	Waiting   int        `json:"waiting"` // changes not started yet
+	Moves     []Job      `json:"moves"`   // between drives, into this one
 	Error     string     `json:"error"`
 }
 
@@ -41,11 +42,12 @@ type tracker struct {
 
 type tracked struct {
 	Transfer
-	t *tracker
+	t     *tracker
+	exact bool // Done is what was sent, not what was read
 }
 
 func (t *tracker) start(p, direction string, size int64) *tracked {
-	x := &tracked{Transfer{Path: p, Direction: direction, Size: size}, t}
+	x := &tracked{Transfer: Transfer{Path: p, Direction: direction, Size: size}, t: t}
 	t.mu.Lock()
 	t.live = append(t.live, x)
 	t.mu.Unlock()
@@ -66,6 +68,19 @@ func (x *tracked) end(err error) {
 	}
 }
 
+// drop forgets a transfer that goes on later.
+func (x *tracked) drop() {
+	x.t.mu.Lock()
+	defer x.t.mu.Unlock()
+	x.t.live = slices.DeleteFunc(x.t.live, func(y *tracked) bool { return y == x })
+}
+
+func (x *tracked) set(n int64) {
+	x.t.mu.Lock()
+	x.Done = n
+	x.t.mu.Unlock()
+}
+
 type counted struct {
 	io.Reader
 	x *tracked
@@ -80,10 +95,15 @@ func (c counted) Read(b []byte) (int, error) {
 }
 
 func (d *Drive) Activity() *Activity {
-	a := &Activity{Name: d.Name, Transfers: []Transfer{}, Recent: []Transfer{}}
+	a := &Activity{Name: d.Name, Transfers: []Transfer{}, Recent: []Transfer{}, Moves: d.Moves()}
+	var moved []Transfer // counted right already
 	d.track.mu.Lock()
 	for _, x := range d.track.live {
-		a.Transfers = append(a.Transfers, x.Transfer)
+		if x.exact {
+			moved = append(moved, x.Transfer)
+		} else {
+			a.Transfers = append(a.Transfers, x.Transfer)
+		}
 	}
 	a.Recent = append(a.Recent, d.track.recent...)
 	d.track.mu.Unlock()
@@ -109,6 +129,10 @@ func (d *Drive) Activity() *Activity {
 			a.Transfers = append(a.Transfers, t)
 		}
 	}
+	if d.metered {
+		d.meter.correct(a.Transfers)
+	}
+	a.Transfers = append(a.Transfers, moved...)
 	for _, s := range stats.Transferred() {
 		if s.Checked || s.What != "transferring" {
 			continue

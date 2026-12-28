@@ -40,6 +40,10 @@ const (
 
 type Drive struct {
 	track   tracker
+	meter   meter
+	metered bool
+	moves   movers
+	other   func(account, path string) // refreshes a drive that a move changed
 	Name    string
 	fs      fs.Fs
 	vfs     *vfs.VFS
@@ -137,6 +141,7 @@ func Open(ctx context.Context, a *state.Account) (*Drive, error) {
 		return nil, err
 	}
 	d := &Drive{Name: a.Name, fs: f, kick: make(chan struct{}, 1), missing: map[string]time.Time{}}
+	d.metered = d.meter.watch(f)
 	d.followRenames()
 	return d, nil
 }
@@ -743,6 +748,8 @@ func (d *Drive) maintain(ctx context.Context) error {
 
 // Run keeps files, limits and mirrors up to date until ctx ends.
 func (d *Drive) Run(ctx context.Context) {
+	d.startMoves(ctx)
+	defer d.moves.wg.Wait()
 	if d.native != nil {
 		go d.native.watch(ctx)
 	}
@@ -760,6 +767,15 @@ func (d *Drive) Run(ctx context.Context) {
 		case <-t.C:
 		case <-d.kick:
 		}
+	}
+}
+
+// OnMove sets how a move tells the drives it changed to look again.
+func (d *Drive) OnMove(fn func(account, path string)) { d.other = fn }
+
+func (d *Drive) refreshOther(account, p string) {
+	if d.other != nil {
+		d.other(account, p)
 	}
 }
 

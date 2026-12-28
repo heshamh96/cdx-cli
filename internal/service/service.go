@@ -73,13 +73,21 @@ func Serve(name string) error {
 
 	srv := &http.Server{Handler: handler(d, stop)}
 	go srv.Serve(l)
-	go d.Run(ctx)
+	d.OnMove(func(account, p string) { _ = Call(account, "POST", "/refresh", p, nil) })
+	ran := make(chan struct{})
+	go func() { d.Run(ctx); close(ran) }()
 	gone := make(chan error, 1)
 	go func() { gone <- d.Wait() }()
 	select {
 	case <-ctx.Done():
 		err = d.Unmount()
 	case err = <-gone: // ejected from the file manager
+	}
+	// Moves save where they are; the next start continues them.
+	stop()
+	select {
+	case <-ran:
+	case <-time.After(5 * time.Second):
 	}
 	_ = srv.Close()
 	return err
@@ -124,6 +132,11 @@ func handler(d *drive.Drive, stop func()) http.Handler {
 	on("POST /sync", func(*http.Request, string) (any, error) { d.Kick(); return ok, nil })
 	on("POST /refresh", func(r *http.Request, p string) (any, error) { d.Refresh(r.Context(), p); return ok, nil })
 	on("GET /activity", func(*http.Request, string) (any, error) { return d.Activity(), nil })
+	on("GET /migrate", func(*http.Request, string) (any, error) { return d.Moves(), nil })
+	on("POST /migrate", func(_ *http.Request, job string) (any, error) { return d.AddMove(job) })
+	on("POST /migrate/pause", func(_ *http.Request, id string) (any, error) { return ok, d.PauseMove(id) })
+	on("POST /migrate/continue", func(_ *http.Request, id string) (any, error) { return ok, d.ContinueMove(id) })
+	on("POST /migrate/cancel", func(_ *http.Request, id string) (any, error) { return ok, d.CancelMove(id) })
 	on("POST /link", func(r *http.Request, p string) (any, error) {
 		u, err := d.Link(r.Context(), p)
 		return map[string]string{"url": u}, err
