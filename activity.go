@@ -14,7 +14,9 @@ import (
 )
 
 type activityView struct {
-	Running bool `json:"running"`
+	Running  bool   `json:"running"`
+	Provider string `json:"provider"`
+	Email    string `json:"email"`
 	drive.Activity
 }
 
@@ -26,6 +28,7 @@ func activities(args []string) ([]activityView, error) {
 	out := make([]activityView, len(as))
 	for i, a := range as {
 		v := &out[i]
+		v.Provider, v.Email = a.Provider, a.Email
 		v.Activity = drive.Activity{Name: a.Name, Transfers: []drive.Transfer{}, Recent: []drive.Transfer{}}
 		v.Running = service.Running(a.Name) && service.Call(a.Name, "GET", "/activity", "", &v.Activity) == nil
 	}
