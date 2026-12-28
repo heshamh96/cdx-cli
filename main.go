@@ -177,8 +177,8 @@ func newRoot() *cobra.Command {
 		return say(a, "Added %s. Start it with: cdx up %s\nIts folder will be %s", a.Name, a.Name, a.Mountpoint)
 	}}
 	f := li.Flags()
-	f.StringVar(&lo.name, "name", "", "name for this account, to use several of one provider")
-	f.StringVar(&lo.folder, "folder", "", "where the drive appears")
+	f.StringVar(&lo.name, "name", "", "short name for this account in commands")
+	f.StringVar(&lo.folder, "folder", "", "where the drive appears (its name always starts with cdx-)")
 	f.StringVar(&lo.id, "client-id", "", "use your own app keys")
 	f.StringVar(&lo.secret, "client-secret", "", "secret for --client-id")
 	f.BoolVar(&lo.noBrowser, "no-browser", false, "print the sign-in address instead of opening it")
@@ -232,16 +232,16 @@ func newRoot() *cobra.Command {
 		if asJSON {
 			return say(vs, "")
 		}
-		rows := [][]string{{"ACCOUNT", "STATE", "ON DEVICE", "CLOUD", "FOLDER"}}
+		rows := [][]string{{"ACCOUNT", "EMAIL", "STATE", "ON DEVICE", "CLOUD", "FOLDER"}}
 		for _, v := range vs {
-			r := []string{v.Name, "stopped", "-", "-", v.Mountpoint}
+			r := []string{v.Name, v.Email, "stopped", "-", "-", v.Mountpoint}
 			if v.Running {
-				r[1], r[2], r[3] = "running", size(v.Live.Local), size(v.Live.Used)+" of "+size(v.Live.Total)
+				r[2], r[3], r[4] = "running", size(v.Live.Local), size(v.Live.Used)+" of "+size(v.Live.Total)
 				if v.Live.Activity != "" {
-					r[1] = v.Live.Activity
+					r[2] = v.Live.Activity
 				}
 				if v.Live.Uploading > 0 {
-					r[1] = fmt.Sprintf("uploading %d", v.Live.Uploading)
+					r[2] = fmt.Sprintf("uploading %d", v.Live.Uploading)
 				}
 			}
 			rows = append(rows, r)

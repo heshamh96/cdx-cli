@@ -11,7 +11,7 @@ fail() { echo "FAIL: $*"; exit 1; }
 wait_for() { local i; for i in $(seq 1 "$1"); do eval "$2" && return 0; sleep 0.5; done; fail "timed out: $2"; }
 mounted() { mount | grep -qF " $1 "; }
 start() {
-  "$CDX" login local --name d --root "$CLOUD" --folder "$MNT" >/dev/null || fail login
+  "$CDX" login local --name d --root "$CLOUD" >/dev/null || fail login
   "$CDX" up d >/dev/null || fail up
   mounted "$MNT" || fail "not really mounted"
 }
@@ -87,14 +87,16 @@ t_errors() {
   [ "$("$CDX" --json status)" = "[]" ] || fail "json empty"
   "$CDX" login google 2>&1 | grep -q "client-id" || fail "missing key message"
   mkdir -p "$MNT"; echo mine > "$MNT/mine"
-  "$CDX" login local --name d --root "$CLOUD" --folder "$MNT" >/dev/null
+  "$CDX" login local --name d --root "$CLOUD" >/dev/null
+  "$CDX" login local --root "$CLOUD" 2>&1 | grep -q "already used by the account d" || fail "same folder twice"
+  "$CDX" login local --root "$CLOUD" --folder "$HOMEDIR/Mine" | grep -q "$HOMEDIR/cdx-Mine" || fail "prefix missing"
   "$CDX" ls d: 2>&1 | grep -q "cdx up d" || fail "not-running hint"
   "$CDX" up d 2>&1 | grep -q "not empty" || fail "mounted over user files"
   [ "$(cat "$MNT/mine")" = mine ] || fail "user file hidden"
 }
 
 run() {
-  HOMEDIR="$BASE/$1"; CLOUD="$HOMEDIR/cloud"; MNT="$HOMEDIR/Drive Desktop"; export HOME="$HOMEDIR" CDX_HOME="$HOMEDIR/c"
+  HOMEDIR="$BASE/$1"; CLOUD="$HOMEDIR/cloud"; MNT="$HOMEDIR/cdx-me@example.com-local"; export HOME="$HOMEDIR" CDX_HOME="$HOMEDIR/c"
   mkdir -p "$CLOUD"
   trap '"$CDX" down d >/dev/null 2>&1' EXIT
   "t_$1"

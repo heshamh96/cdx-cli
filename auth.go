@@ -2,11 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"time"
+	"unicode"
 
 	_ "github.com/rclone/rclone/backend/drive"
 	_ "github.com/rclone/rclone/backend/local"
@@ -25,15 +30,18 @@ import (
 // they are not confidential and grant no access without a user signing in.
 var googleID, googleSecret, microsoftID, microsoftSecret string
 
-type provider struct{ backend, folder, id, secret string }
+type provider struct {
+	backend, suffix, id, secret string
+	userURL                     string // answers with the signed-in user
+}
 
 func providers() map[string]provider {
 	p := map[string]provider{
-		"google":   {"drive", "Google Drive Desktop", googleID, googleSecret},
-		"onedrive": {"onedrive", "OneDrive Desktop", microsoftID, microsoftSecret},
+		"google":   {"drive", "Gdrive", googleID, googleSecret, "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)"},
+		"onedrive": {"onedrive", "onedrive", microsoftID, microsoftSecret, "https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName"},
 	}
 	if os.Getenv("CDX_DEV") != "" {
-		p["local"] = provider{folder: "Local Desktop"}
+		p["local"] = provider{suffix: "local"}
 	}
 	return p
 }
@@ -59,39 +67,27 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 	if !ok {
 		return nil, fmt.Errorf("unknown provider %q: use google or onedrive", kind)
 	}
-	if o.name == "" {
-		o.name = kind
-	}
-	if err := state.ValidName(o.name); err != nil {
-		return nil, err
-	}
-	h, err := os.UserHomeDir()
-	if err != nil {
-		return nil, err
-	}
-	if o.folder == "" {
-		folder := p.folder
-		if o.name != kind {
-			folder += " (" + o.name + ")"
-		}
-		o.folder = filepath.Join(h, folder)
-	}
-	if o.folder, err = filepath.Abs(o.folder); err != nil {
-		return nil, err
-	}
 	st, err := state.Load()
 	if err != nil {
 		return nil, err
 	}
-	for _, a := range st.Accounts {
-		if a.Name == o.name {
-			return nil, fmt.Errorf("account %q already exists; add another with --name", o.name)
-		}
-		if a.Mountpoint == o.folder {
-			return nil, fmt.Errorf("%s is already used by %s", o.folder, a.Name)
+	if o.name == "" {
+		// A second account of the same service becomes google2, and so on.
+		o.name = kind
+		for i := 2; ; i++ {
+			if _, err := st.Get(o.name); err != nil {
+				break
+			}
+			o.name = fmt.Sprint(kind, i)
 		}
 	}
-	a := &state.Account{Name: o.name, Provider: kind, Mountpoint: o.folder, CacheLimit: 10 << 30, Kept: []string{}, Mirrors: []state.Mirror{}, Root: o.root}
+	if err := state.ValidName(o.name); err != nil {
+		return nil, err
+	}
+	if _, err := st.Get(o.name); err == nil {
+		return nil, fmt.Errorf("account %q already exists; choose another --name", o.name)
+	}
+	a := &state.Account{Name: o.name, Provider: kind, Email: "me@example.com", CacheLimit: 10 << 30, Kept: []string{}, Mirrors: []state.Mirror{}, Root: o.root}
 	if kind != "local" {
 		if o.id == "" {
 			o.id, o.secret = p.id, p.secret
@@ -100,6 +96,10 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 			return nil, errors.New("this build has no built-in sign-in keys; pass --client-id and --client-secret (see docs/own-keys.md)")
 		}
 		params := rc.Params{"client_id": o.id, "client_secret": o.secret}
+		if kind == "onedrive" {
+			// rclone's usual permissions plus User.Read, to learn the email.
+			params["access_scopes"] = "User.Read Files.Read Files.ReadWrite Files.Read.All Files.ReadWrite.All Sites.Read.All offline_access"
+		}
 		if kind == "google" {
 			params["scope"] = "drive"
 			// Google Docs appear as links that open in the browser.
@@ -118,9 +118,90 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 			config.DeleteRemote(o.name)
 			return nil, fmt.Errorf("sign-in failed: %w", err)
 		}
+		var tok struct {
+			AccessToken string `json:"access_token"`
+		}
+		err := json.Unmarshal([]byte(config.GetValue(o.name, "token")), &tok)
+		if err == nil {
+			a.Email, err = fetchEmail(ctx, p.userURL, tok.AccessToken)
+		}
+		if err != nil {
+			config.DeleteRemote(o.name)
+			return nil, fmt.Errorf("signed in, but could not read the account's email: %w", err)
+		}
 	}
-	return a, state.Update(func(s *state.State) error {
-		s.Accounts = append(s.Accounts, a)
-		return nil
-	})
+	if a.Mountpoint, err = driveFolder(o.folder, a.Email, p.suffix); err == nil {
+		err = state.Update(func(s *state.State) error {
+			for _, b := range s.Accounts {
+				if b.Mountpoint == a.Mountpoint {
+					return fmt.Errorf("%s is already used by the account %s", a.Mountpoint, b.Name)
+				}
+			}
+			s.Accounts = append(s.Accounts, a)
+			return nil
+		})
+	}
+	if err != nil {
+		config.DeleteRemote(o.name)
+		return nil, err
+	}
+	return a, nil
+}
+
+// driveFolder names a drive cdx-<email>-<service>. The cdx- prefix is always
+// there so it can't be mistaken for the official apps' folders.
+func driveFolder(custom, email, suffix string) (string, error) {
+	if custom == "" {
+		h, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		email = strings.Map(func(r rune) rune {
+			if r == '/' || r == ':' || unicode.IsControl(r) {
+				return '_'
+			}
+			return r
+		}, email)
+		return filepath.Join(h, "cdx-"+email+"-"+suffix), nil
+	}
+	p, err := filepath.Abs(custom)
+	if err != nil {
+		return "", err
+	}
+	if dir, base := filepath.Split(p); !strings.HasPrefix(base, "cdx-") {
+		p = filepath.Join(dir, "cdx-"+base)
+	}
+	return p, nil
+}
+
+func fetchEmail(ctx context.Context, url, token string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("the service answered %s", res.Status)
+	}
+	var v struct {
+		User              struct{ EmailAddress string }
+		Mail              string
+		UserPrincipalName string
+	}
+	if err := json.NewDecoder(res.Body).Decode(&v); err != nil {
+		return "", err
+	}
+	for _, e := range []string{v.User.EmailAddress, v.Mail, v.UserPrincipalName} {
+		if e != "" {
+			return strings.ToLower(e), nil
+		}
+	}
+	return "", errors.New("the service did not give an email")
 }

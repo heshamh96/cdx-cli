@@ -23,6 +23,7 @@ type Mirror struct {
 type Account struct {
 	Name       string   `json:"name"`
 	Provider   string   `json:"provider"`
+	Email      string   `json:"email"`
 	Mountpoint string   `json:"mountpoint"`
 	CacheLimit int64    `json:"cacheLimit"` // bytes, 0 = unlimited
 	Autostart  bool     `json:"autostart"`

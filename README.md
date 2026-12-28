@@ -25,6 +25,13 @@ cdx mirror add onedrive:Docs ~/Docs-offline
 cdx autostart google on
 ```
 
+Drives are named after the account, so several accounts are easy to tell apart and never look like the official apps' folders:
+
+```
+~/cdx-you@gmail.com-Gdrive
+~/cdx-you@outlook.com-onedrive
+```
+
 Every path can be `account:path` or a real path inside the drive folder. Add `--json` to any command for scripts.
 
 ## Safety
