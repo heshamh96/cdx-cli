@@ -18,6 +18,7 @@ import (
 	_ "github.com/rclone/rclone/backend/onedrive"
 	_ "github.com/rclone/rclone/cmd/mount"
 	_ "github.com/rclone/rclone/cmd/nfsmount"
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configfile"
 	"github.com/rclone/rclone/fs/rc"
@@ -34,6 +35,11 @@ type provider struct {
 	backend, suffix, id, secret string
 	userURL                     string // answers with the signed-in user
 }
+
+// signInPage is what the browser shows afterwards. It must stay on one line.
+const signInPage = `<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Cloud-Drive-X</title><body style="font:18px system-ui;max-width:32em;margin:15vh auto;padding:0 1em">{{if .OK}}<h1>You're signed in</h1><p>You can close this tab and go back to Cloud-Drive-X or your terminal.</p>{{else}}<h1>Sign-in didn't finish</h1><p>{{.Name}} {{.Description}}</p><p>Close this tab and try again.</p>{{end}}</body></html>`
+
+const oneDriveURL = "https://graph.microsoft.com/v1.0/me/drive?$select=id,driveType"
 
 func providers() map[string]provider {
 	p := map[string]provider{
@@ -95,12 +101,21 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 		if o.id == "" {
 			return nil, errors.New("this build has no built-in sign-in keys; pass --client-id and --client-secret (see docs/own-keys.md)")
 		}
-		params := rc.Params{"client_id": o.id, "client_secret": o.secret}
+		params := rc.Params{"client_id": o.id, "client_secret": o.secret, "config_template": signInPage}
+		opt := config.UpdateRemoteOpt{NoOutput: true}
+		// Always ask which account: a browser with one account signed in would
+		// otherwise use it silently.
 		if kind == "onedrive" {
+			// Stop after the token: rclone would take the first drive Microsoft
+			// lists, which on personal accounts can be a hidden system one.
+			opt.NonInteractive = true
+			params["config_is_local"] = "true"
+			params["auth_url"] = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?prompt=select_account"
 			// rclone's usual permissions plus User.Read, to learn the email.
 			params["access_scopes"] = "User.Read Files.Read Files.ReadWrite Files.Read.All Files.ReadWrite.All Sites.Read.All offline_access"
 		}
 		if kind == "google" {
+			params["auth_url"] = "https://accounts.google.com/o/oauth2/auth?prompt=select_account"
 			params["scope"] = "drive"
 			// Google Docs appear as links that open in the browser.
 			params["export_formats"] = "desktop"
@@ -108,13 +123,17 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 				params["export_formats"] = "webloc"
 			}
 		}
-		if o.noBrowser {
-			oauthutil.OpenURL = func(u string) error {
+		fs.GetConfig(ctx).LogLevel = fs.LogLevelError // our own messages are enough
+		openBrowser := oauthutil.OpenURL
+		oauthutil.OpenURL = func(u string) error {
+			if o.noBrowser {
 				fmt.Fprintln(os.Stderr, "Open this address in a browser on this computer:\n"+u)
 				return nil
 			}
+			fmt.Fprintln(os.Stderr, "Sign in with your browser. If it doesn't open, go to:\n"+u)
+			return openBrowser(u)
 		}
-		if _, err := config.CreateRemote(ctx, o.name, p.backend, params, config.UpdateRemoteOpt{NoOutput: true}); err != nil {
+		if _, err := config.CreateRemote(ctx, o.name, p.backend, params, opt); err != nil {
 			config.DeleteRemote(o.name)
 			return nil, fmt.Errorf("sign-in failed: %w", err)
 		}
@@ -128,6 +147,19 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 		if err != nil {
 			config.DeleteRemote(o.name)
 			return nil, fmt.Errorf("signed in, but could not read the account's email: %w", err)
+		}
+		if kind == "onedrive" {
+			var d struct{ ID, DriveType string }
+			if err = getJSON(ctx, oneDriveURL, tok.AccessToken, &d); err == nil && d.ID == "" {
+				err = errors.New("this account has no OneDrive")
+			}
+			if err != nil {
+				config.DeleteRemote(o.name)
+				return nil, fmt.Errorf("signed in, but could not find your OneDrive: %w", err)
+			}
+			config.FileSetValue(o.name, "drive_id", d.ID)
+			config.FileSetValue(o.name, "drive_type", d.DriveType)
+			config.SaveConfig()
 		}
 	}
 	if a.Mountpoint, err = driveFolder(o.folder, a.Email, p.suffix); err == nil {
@@ -174,28 +206,32 @@ func driveFolder(custom, email, suffix string) (string, error) {
 	return p, nil
 }
 
-func fetchEmail(ctx context.Context, url, token string) (string, error) {
+func getJSON(ctx context.Context, url, token string, v any) error {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
-		return "", err
+		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("the service answered %s", res.Status)
+		return fmt.Errorf("the service answered %s", res.Status)
 	}
+	return json.NewDecoder(res.Body).Decode(v)
+}
+
+func fetchEmail(ctx context.Context, url, token string) (string, error) {
 	var v struct {
 		User              struct{ EmailAddress string }
 		Mail              string
 		UserPrincipalName string
 	}
-	if err := json.NewDecoder(res.Body).Decode(&v); err != nil {
+	if err := getJSON(ctx, url, token, &v); err != nil {
 		return "", err
 	}
 	for _, e := range []string{v.User.EmailAddress, v.Mail, v.UserPrincipalName} {
