@@ -1,0 +1,56 @@
+# Builds the Linux downloads of cdx and Cloud-Drive-X with the real sign-in keys.
+# Started by hand; it publishes nothing. scripts/release.sh collects the results.
+name: Release build
+on:
+  workflow_dispatch:
+    inputs:
+      version: {description: "Version, such as 0.1.0", required: true}
+permissions: {contents: read}
+jobs:
+  linux:
+    strategy: {fail-fast: false, matrix: {include: [{os: ubuntu-24.04, arch: x86_64, go: amd64}, {os: ubuntu-24.04-arm, arch: aarch64, go: arm64}]}}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ inputs.version }}
+      CDX_SRC: ${{ github.workspace }}
+      GOOGLE_ID: ${{ secrets.CDX_GOOGLE_ID }}
+      GOOGLE_SECRET: ${{ secrets.CDX_GOOGLE_SECRET }}
+      MICROSOFT_ID: ${{ secrets.CDX_MICROSOFT_ID }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with: {repository: heshamh96/Cloud-Drive-X, path: app, submodules: true}
+      - uses: actions/setup-go@v6
+        with: {go-version-file: go.mod}
+      - run: |
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -qx "version = \"$VERSION\"" app/src-tauri/Cargo.toml
+          [ -n "$GOOGLE_ID" ] && [ -n "$GOOGLE_SECRET" ] && [ -n "$MICROSOFT_ID" ]
+          echo "CDX_LDFLAGS=-X main.version=$VERSION -X main.googleID=$GOOGLE_ID -X main.googleSecret=$GOOGLE_SECRET -X main.microsoftID=$MICROSOFT_ID" >> "$GITHUB_ENV"
+      - run: sudo apt-get update -qq && sudo apt-get install -yqq libwebkit2gtk-4.1-dev libayatana-appindicator3-dev flatpak flatpak-builder fuse3 appstream
+      - run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+          mkdir out
+          flatpak remote-add --user flathub https://flathub.org/repo/flathub.flatpakrepo
+      - name: cdx
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w $CDX_LDFLAGS" -o cdx .
+          [ "$(./cdx --version)" = "cdx version $VERSION" ]
+          tar czf "out/cdx-$VERSION-linux-${{ matrix.go }}.tar.gz" cdx LICENSE README.md
+          cp cdx packaging/flatpak/cdx
+          flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse --repo=repo build-cdx packaging/flatpak/net.meta_thinking.cdx.yml
+          flatpak build-bundle repo "out/cdx-$VERSION-${{ matrix.arch }}.flatpak" net.meta_thinking.cdx --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
+      - name: Cloud-Drive-X
+        run: |
+          cd app && npm ci && npm run cdx && npm test && npx tauri build --no-bundle
+          mkdir -p packaging/flatpak/bin
+          cp src-tauri/target/release/{cloud-drive-x,cdx} ../packaging/flatpak/fusermount3 packaging/flatpak/bin/
+          cd .. && flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse --repo=repo build-app app/packaging/flatpak/net.meta_thinking.CloudDriveX.yml
+          flatpak build-bundle repo "out/Cloud-Drive-X-$VERSION-${{ matrix.arch }}.flatpak" net.meta_thinking.CloudDriveX --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
+      - run: test/flatpak.sh out/cdx-*.flatpak net.meta_thinking.cdx
+      - run: rm -rf ~/flatpak-cloud && test/flatpak.sh out/Cloud-Drive-X-*.flatpak net.meta_thinking.CloudDriveX
+      - uses: actions/upload-artifact@v4
+        with: {name: "release-${{ matrix.arch }}", path: out}
