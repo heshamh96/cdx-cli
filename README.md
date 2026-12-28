@@ -50,7 +50,7 @@ Signing in adds cdx actions to your file manager: free up space, keep on this de
 A green circle with a check means a file, or everything in a folder, is on this device. A cloud means it is online.
 
 - **Finder**: when Cloud-Drive-X is installed. Drives then appear under *Locations*.
-- **GNOME Files, Nemo and Caja**: with `nautilus-python`, `nemo-python` or `python-caja` installed. `cdx menu status` says what is missing. Restart the file manager once after signing in.
+- **GNOME Files, Nemo and Caja**: with `nautilus-python`, `nemo-python` or `python-caja` installed. `cdx menu setup` installs it for GNOME Files, after your system asks for your password, and restarts Files.
 - **Dolphin**: not yet. Use `cdx ls` or Cloud-Drive-X.
 
 ## Safety

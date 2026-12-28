@@ -44,21 +44,75 @@ func menuRefresh() {
 	}
 }
 
-// menuHint says what GNOME Files needs before it can show markers.
-func menuHint() string {
+// addOns are the packages that let GNOME Files load markers, by package manager.
+var addOns = [][]string{
+	{"apt-get", "install", "-y", "python3-nautilus"},
+	{"dnf", "install", "-y", "nautilus-python"},
+	{"pacman", "-S", "--noconfirm", "python-nautilus"},
+	{"zypper", "--non-interactive", "install", "python3-nautilus"},
+}
+
+// addOn is the command that installs what GNOME Files lacks, or nil.
+func addOn() (cmd []string, missing bool) {
 	if runtime.GOOS != "linux" || nautilusPython() || service.Host("sh", "-c", "command -v nautilus").Run() != nil {
-		return ""
+		return nil, false
 	}
-	for _, p := range [][2]string{{"apt", "sudo apt install python3-nautilus"}, {"dnf", "sudo dnf install nautilus-python"}, {"pacman", "sudo pacman -S python-nautilus"}, {"zypper", "sudo zypper install python3-nautilus"}} {
-		if service.Host("sh", "-c", "command -v "+p[0]).Run() == nil {
-			return "To see which files are online in GNOME Files, run: " + p[1] + " - then: cdx menu on - and restart Files with: nautilus -q"
+	for _, c := range addOns {
+		if service.Host("sh", "-c", "command -v "+c[0]).Run() == nil {
+			return c, true
 		}
 	}
-	return "To see which files are online in GNOME Files, install its Python extension support (nautilus-python)"
+	return nil, true
+}
+
+func menuHint() string {
+	cmd, missing := addOn()
+	switch {
+	case !missing:
+		return ""
+	case cmd == nil:
+		return "GNOME Files needs its Python extension support (nautilus-python) to show which files are online"
+	}
+	return "GNOME Files needs a small add-on to show which files are online. Install it with: cdx menu setup"
+}
+
+// menuSetup installs the add-on, after the system has asked for the password.
+func menuSetup() error {
+	cmd, missing := addOn()
+	if missing {
+		if cmd == nil {
+			return errors.New(menuHint())
+		}
+		how := "pkexec" // asks in a window
+		if service.Host("sh", "-c", "command -v pkexec").Run() != nil {
+			how = "sudo"
+		}
+		c := service.Host(append([]string{how}, cmd...)...)
+		c.Stdin = os.Stdin
+		var out strings.Builder
+		c.Stdout, c.Stderr = &out, &out
+		if err := c.Run(); err != nil {
+			if code := c.ProcessState.ExitCode(); how == "pkexec" && (code == 126 || code == 127) {
+				return errors.New("nothing was installed, because the password was not given")
+			}
+			lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+			return fmt.Errorf("could not install the add-on: %s", lines[len(lines)-1])
+		}
+		if !nautilusPython() {
+			return errors.New("the add-on was installed, but GNOME Files does not have it")
+		}
+	}
+	if err := menuOn(); err != nil {
+		return err
+	}
+	if missing {
+		_ = service.Host("nautilus", "-q").Run() // it loads add-ons only when it starts
+	}
+	return nil
 }
 
 func menuCmd() *cobra.Command {
-	c := &cobra.Command{Use: "menu <on|off|status>", Short: "Right-click actions in your file manager", Args: cobra.ExactArgs(1), RunE: func(_ *cobra.Command, args []string) error {
+	c := &cobra.Command{Use: "menu <on|off|status|setup>", Short: "Right-click actions in your file manager", Args: cobra.ExactArgs(1), RunE: func(_ *cobra.Command, args []string) error {
 		h, err := os.UserHomeDir()
 		if err != nil {
 			return err
@@ -70,9 +124,11 @@ func menuCmd() *cobra.Command {
 			if err = menu.Off(h); err == nil && drive.Helper() != "" {
 				err = errors.New("on this Mac the actions are part of the drive and can't be turned off")
 			}
+		case "setup":
+			err = menuSetup()
 		case "status":
 		default:
-			err = errors.New("use on, off or status")
+			err = errors.New("use on, off, status or setup")
 		}
 		if err != nil {
 			return err
@@ -87,7 +143,7 @@ func menuCmd() *cobra.Command {
 		if hint != "" {
 			text += "\n" + hint
 		}
-		return say(map[string]any{"menu": on, "hint": hint}, "%s", text)
+		return say(map[string]any{"menu": on, "hint": hint, "setup": strings.HasSuffix(hint, "cdx menu setup")}, "%s", text)
 	}}
 	c.AddCommand(&cobra.Command{Use: "run <action> <path>...", Hidden: true, Args: cobra.MinimumNArgs(2), RunE: func(c *cobra.Command, args []string) error {
 		msg, err := menuRun(c.Context(), args[0], args[1:])
