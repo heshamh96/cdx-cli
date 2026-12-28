@@ -41,6 +41,7 @@ const (
 
 type Drive struct {
 	sizes   sizes
+	renames renames
 	track   tracker
 	meter   meter
 	metered bool
@@ -155,12 +156,50 @@ func Open(ctx context.Context, a *state.Account) (*Drive, error) {
 	return d, nil
 }
 
+// renames knows whether files are being renamed. For a moment after the cloud
+// has renamed one, rclone has it under its new name but still asks for the old.
+type renames struct {
+	mu   sync.Mutex
+	now  int
+	last time.Time
+}
+
+func (r *renames) begin() (end func()) {
+	add := func(n int) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.now += n
+		r.last = time.Now()
+	}
+	add(1)
+	return func() { add(-1) }
+}
+
+// settle waits until the last rename is over, and tells whether it had to.
+func (r *renames) settle(ctx context.Context) (waited bool) {
+	for ctx.Err() == nil {
+		r.mu.Lock()
+		over := r.now == 0 && time.Since(r.last) > time.Second
+		r.mu.Unlock()
+		if over {
+			return waited
+		}
+		waited = true
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-ctx.Done():
+		}
+	}
+	return false
+}
+
 // followRenames keeps "always keep" marks on files that are renamed or moved.
 func (d *Drive) followRenames() {
 	ft := d.fs.Features()
 	if move := ft.Move; move != nil {
 		ft.Move = func(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
 			from := src.Remote()
+			defer d.renames.begin()()
 			o, err := move(ctx, src, remote)
 			if err == nil {
 				d.renamed(from, remote)
@@ -170,6 +209,7 @@ func (d *Drive) followRenames() {
 	}
 	if move := ft.DirMove; move != nil {
 		ft.DirMove = func(ctx context.Context, src fs.Fs, from, to string) error {
+			defer d.renames.begin()()
 			err := move(ctx, src, from, to)
 			if err == nil {
 				d.renamed(from, to)
@@ -877,6 +917,9 @@ func (d *Drive) download(ctx context.Context, p string) error {
 	// It may have been freed or unkept while a large folder was downloading.
 	if a, err := d.account(); err != nil || !a.IsWanted(p) {
 		return err
+	}
+	if d.renames.settle(ctx) {
+		return d.download(ctx, p) // it may be another file now
 	}
 	d.set("Downloading "+p, nil)
 	if d.isFetching(p) {
