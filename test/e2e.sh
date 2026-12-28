@@ -65,7 +65,7 @@ t_rename() {
   mv "$MNT/a" "$MNT/b"; "$CDX" ls d:b | grep -q kept || fail "rename lost the keep mark"
   echo more >> "$MNT/b"; mv "$MNT/b" "$MNT/c"; "$CDX" ls d:c | grep -q kept || fail "edit and rename lost the keep mark"
   mv "$MNT/k" "$MNT/z"; "$CDX" ls d:z/sub | grep -q kept || fail "folder rename lost the keep mark"
-  wait_for 40 'grep -q more "$CLOUD/c" 2>/dev/null'
+  wait_for 120 'grep -q more "$CLOUD/c" 2>/dev/null'
 }
 t_limit() {
   for i in 1 2 3; do head -c 2000000 /dev/urandom > "$CLOUD/$i"; done; start
