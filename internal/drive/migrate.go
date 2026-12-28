@@ -221,7 +221,7 @@ func (d *Drive) startMoves(ctx context.Context) {
 
 // launch needs moves.mu.
 func (d *Drive) launch(m *move) {
-	if d.Paused() {
+	if d.Paused() || sourcePaused(m) {
 		m.mu.Lock()
 		m.State, m.Message = "moving", ""
 		m.mu.Unlock()
@@ -355,7 +355,7 @@ func (d *Drive) Moves() []Job {
 	d.moves.mu.Unlock()
 	for _, m := range ms {
 		j := m.view()
-		if d.Paused() && j.State != "paused" && j.State != "done" {
+		if (d.Paused() || sourcePaused(m)) && j.State != "paused" && j.State != "done" {
 			j.State, j.Message, j.Speed = "held", "", 0
 		}
 		out = append(out, j)

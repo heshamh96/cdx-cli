@@ -61,6 +61,23 @@ func (p place) open(ctx context.Context) (fs.Fs, error) {
 	return drive.Place(ctx, p.account, p.path)
 }
 
+// pausedPlace tells whether one of the drives is paused.
+func pausedPlace(ps ...place) error {
+	st, err := state.Load()
+	if err != nil {
+		return nil
+	}
+	for _, p := range ps {
+		if p.account == nil {
+			continue
+		}
+		if a, err := st.Get(p.account.Name); err == nil && a.IsPaused() {
+			return fmt.Errorf("%s is paused; resume it first (cdx resume %s)", a.Name, a.Name)
+		}
+	}
+	return nil
+}
+
 type copyResult struct {
 	Files  int64  `json:"files"`
 	Bytes  int64  `json:"bytes"`
@@ -95,6 +112,19 @@ func copyTo(ctx context.Context, from, into string, recursive, overwrite, progre
 	if err != nil {
 		return nil, err
 	}
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	if err := pausedPlace(src, dst); err != nil {
+		return nil, err
+	}
+	go func() { // a pause that begins now ends the copy too
+		for ctx.Err() == nil {
+			time.Sleep(time.Second)
+			if err := pausedPlace(src, dst); err != nil {
+				stop(fmt.Errorf("%w. Then copy again; finished files are skipped", err))
+			}
+		}
+	}()
 	// Recent edits must be online before they can be copied from there.
 	if err := settle(src); err != nil {
 		return nil, err
@@ -154,6 +184,9 @@ func copyTo(ctx context.Context, from, into string, recursive, overwrite, progre
 	}
 	if dst.account != nil && service.Running(dst.account.Name) {
 		_ = service.Call(dst.account.Name, "POST", "/refresh", dst.path, nil)
+	}
+	if cause := context.Cause(ctx); err != nil && cause != nil {
+		err = cause
 	}
 	if errors.Is(err, fs.ErrorImmutableModified) {
 		err = errors.New("different files with the same name are already there, and were left alone; use --overwrite to replace them")

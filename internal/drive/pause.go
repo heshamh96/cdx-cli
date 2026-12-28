@@ -10,10 +10,13 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
+
+	"github.com/heshamh96/cdx-cli/internal/state"
 )
 
 // hold stops what a drive does by itself: uploads, changes from online, kept
-// and synced folders, and moves. Files can still be opened, and commands work.
+// and synced folders, and moves. Files that are not on
+// this device cannot be opened meanwhile. Commands work.
 type hold struct {
 	setting sync.Mutex // one change at a time
 	mu      sync.Mutex
@@ -117,6 +120,9 @@ func (d *Drive) CheckPause() error {
 	if d.cache != nil {
 		d.sendWaiting()
 	}
+	d.mu.Lock()
+	d.fetches.held = nil
+	d.mu.Unlock()
 	if d.native != nil {
 		go d.native.signal() // macOS tries again what was refused
 	}
@@ -137,6 +143,8 @@ func (d *Drive) watchPause(ctx context.Context) {
 		case <-t.C:
 			if d.Paused() {
 				_ = d.CheckPause()
+			} else {
+				d.followSources()
 			}
 		}
 	}
@@ -170,6 +178,31 @@ func (d *Drive) sendWaiting() {
 	}
 }
 
+// sourcePaused tells whether the drive a move reads from is paused.
+func sourcePaused(m *move) bool {
+	st, err := state.Load()
+	if err != nil {
+		return false
+	}
+	a, err := st.Get(accountOf(m.From))
+	return err == nil && a.IsPaused()
+}
+
+// followSources stops and starts moves with the drives they read from.
+func (d *Drive) followSources() {
+	d.moves.mu.Lock()
+	for _, m := range d.moves.jobs {
+		m.mu.Lock()
+		running := m.cancel != nil
+		m.mu.Unlock()
+		if running && sourcePaused(m) {
+			m.halt()
+		}
+	}
+	d.moves.mu.Unlock()
+	d.releaseMoves()
+}
+
 // holdMoves stops the moves into this drive, which continue where they were.
 func (d *Drive) holdMoves() {
 	d.moves.mu.Lock()
@@ -184,7 +217,7 @@ func (d *Drive) releaseMoves() {
 	defer d.moves.mu.Unlock()
 	for _, m := range d.moves.jobs {
 		m.mu.Lock()
-		idle := m.cancel == nil && m.State != "paused" && m.State != "done"
+		idle := m.cancel == nil && m.State != "paused" && m.State != "done" && !sourcePaused(m)
 		m.mu.Unlock()
 		if idle {
 			d.launch(m)

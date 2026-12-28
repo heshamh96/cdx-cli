@@ -526,7 +526,17 @@ func newRoot() *cobra.Command {
 		each("sync", "Check for work now", "%s is checking", syncNow),
 		pauseCmd(),
 		each("resume", "Go on syncing after a pause", "%s is syncing", func(n string) error { return setPause(n, time.Time{}) }),
-		pathCmd("keep", "Always keep a file or folder on this device", simple("/keep", "%s will stay on this device")),
+		pathCmd("cancel", "Cancel a download; the file stays online", simple("/cancel", "%s is no longer downloading")),
+		pathCmd("keep", "Always keep a file or folder on this device", func(n, p string) error {
+			st, err := state.Load()
+			if err != nil {
+				return err
+			}
+			if a, err := st.Get(n); err == nil && a.IsPaused() {
+				return simple("/keep", "%s will be downloaded when syncing goes on")(n, p)
+			}
+			return simple("/keep", "%s will stay on this device")(n, p)
+		}),
 		pathCmd("unkeep", "Stop always keeping a file or folder", simple("/unkeep", "%s may now be removed locally when space is needed")),
 		link, del, cp, migrateCmd(), menuCmd(), mirror, limit, auto, open, serve)
 	return root

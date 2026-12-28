@@ -53,8 +53,10 @@ type Drive struct {
 	native  *native // set instead of the three above on macOS with the app
 	keepMu  sync.Mutex
 	kick    chan struct{}
+	whole   map[string]bool      // kept folders that are fully here; guarded by mu
 	missing map[string]time.Time // kept paths that are gone; guarded by keepMu
 	mu      sync.Mutex
+	fetches fetches
 	lastErr string
 	busy    string
 }
@@ -64,7 +66,7 @@ type Entry struct {
 	Dir     bool      `json:"dir"`
 	Size    int64     `json:"size"`
 	ModTime time.Time `json:"modTime"`
-	Status  string    `json:"status"` // online, partial, local, uploading
+	Status  string    `json:"status"` // online, downloading, partial, local, uploading
 	Kept    bool      `json:"kept"`
 }
 
@@ -142,7 +144,7 @@ func Open(ctx context.Context, a *state.Account) (*Drive, error) {
 		return nil, err
 	}
 	d := &Drive{Name: a.Name, fs: f, kick: make(chan struct{}, 1), missing: map[string]time.Time{}}
-	d.metered = d.meter.watch(f)
+	d.metered = d.meter.watch(f, d.Paused)
 	d.setHold(a.IsPaused())
 	d.followRenames()
 	return d, nil
@@ -175,6 +177,7 @@ func (d *Drive) followRenames() {
 // renamed also leaves the old mark for now: some editors save by renaming the
 // original away and writing a new file in its place. maintain drops it later.
 func (d *Drive) renamed(from, to string) {
+	d.refile(from, to)
 	a, err := d.account()
 	if err != nil || !slices.ContainsFunc(a.Kept, func(k string) bool { return state.Under(k, from) }) {
 		return
@@ -332,8 +335,9 @@ func (d *Drive) fileStatus(p string, size int64) string {
 	return "partial"
 }
 
-// dirStatus only looks at local copies, so it never lists folders online.
-func (d *Drive) dirStatus(p string, kept bool) string {
+// dirStatus only looks at local copies, so it never lists folders online. It
+// knows that a folder is complete once all of a kept one was downloaded.
+func (d *Drive) dirStatus(p string) string {
 	s := "online"
 	d.walkCache(p, func(_ string, m *meta) {
 		if m.Dirty {
@@ -342,8 +346,15 @@ func (d *Drive) dirStatus(p string, kept bool) string {
 			s = "partial"
 		}
 	})
-	if kept && s != "uploading" {
-		return "local"
+	if s == "uploading" {
+		return s
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for k := range d.whole {
+		if state.Under(p, k) {
+			return "local"
+		}
 	}
 	return s
 }
@@ -374,10 +385,13 @@ func (d *Drive) List(p string) ([]Entry, error) {
 		full := strings.TrimPrefix(path.Join(base, i.Name()), "./")
 		e := Entry{Path: full, Dir: i.IsDir(), ModTime: i.ModTime(), Kept: a.IsKept(full)}
 		if e.Dir {
-			e.Status = d.dirStatus(full, e.Kept)
+			e.Status = d.dirStatus(full)
 		} else {
 			e.Size = i.Size()
 			e.Status = d.fileStatus(full, e.Size)
+			if d.isFetching(full) {
+				e.Status = "downloading"
+			}
 		}
 		out = append(out, e)
 	}
@@ -480,6 +494,7 @@ func (d *Drive) Free(p string) (*FreeResult, error) {
 		return nil, err
 	}
 	r := &FreeResult{Skipped: []string{}}
+	d.halt(p, false)
 	if d.native != nil {
 		d.native.touch(append(append(around, a.Kept...), p)...)
 		return r, d.native.free(p, r)
@@ -502,6 +517,7 @@ func (d *Drive) Keep(p string) error {
 	if err := d.Exists(p); err != nil {
 		return err
 	}
+	d.wanted(p)
 	err := state.UpdateAccount(d.Name, func(a *state.Account) error {
 		if a.IsKept(p) {
 			return nil
@@ -532,6 +548,9 @@ func (d *Drive) Unkeep(p string) error {
 		}
 		return fmt.Errorf("%q was not marked to be kept", p)
 	})
+	if err == nil {
+		d.halt(p, true) // nothing asks for it any more
+	}
 	if d.native != nil && err == nil {
 		d.native.touch(p)
 	}
@@ -556,16 +575,19 @@ func (d *Drive) Delete(ctx context.Context, p string) error {
 			return fmt.Errorf("%s is synced with %s; stop syncing it first", m.Remote, m.Local)
 		}
 	}
+	d.halt(p, false)
 	if d.native != nil {
 		k, err := d.native.lookup(ctx, p)
 		if err != nil {
 			return err
 		}
 		if err := d.native.remove(ctx, k, true, ""); err != nil {
+			d.wanted(p) // it is still there
 			return err
 		}
 		d.native.signal()
 	} else if err := d.deleteMounted(ctx, p); err != nil {
+		d.wanted(p)
 		return err
 	}
 	return state.UpdateAccount(d.Name, func(a *state.Account) error {
@@ -678,12 +700,20 @@ func (d *Drive) download(ctx context.Context, p string) error {
 		return err
 	}
 	d.set("Downloading "+p, nil)
+	w, end, err := d.fetching(ctx, p, n.Size(), true)
+	if err != nil {
+		return nil // paused or cancelled just now
+	}
 	h, err := d.vfs.OpenFile(p, os.O_RDONLY, 0)
 	if err != nil {
-		return err
+		return end(0, err)
 	}
-	_, err = io.Copy(io.Discard, until{ctx, h})
-	return errors.Join(err, h.Close())
+	done, err := io.Copy(io.Discard, until{w, h})
+	err = end(done, errors.Join(err, h.Close()))
+	if err == error(errCancelled) || err == error(errPaused) {
+		return nil
+	}
+	return err
 }
 
 func (d *Drive) enforceLimit(a *state.Account) {
@@ -735,8 +765,17 @@ func (d *Drive) maintain(ctx context.Context) error {
 		return d.native.maintain(ctx, a)
 	}
 	var errs []error
+	whole := map[string]bool{}
+	defer func() {
+		d.mu.Lock()
+		d.whole = whole
+		d.mu.Unlock()
+	}()
 	for _, k := range a.Kept {
 		err := d.download(ctx, k)
+		if err == nil && ctx.Err() == nil {
+			whole[k] = true
+		}
 		if errors.Is(err, os.ErrNotExist) {
 			if _, err := d.vfs.Stat(k); errors.Is(err, os.ErrNotExist) {
 				d.dropMissing(k)

@@ -222,9 +222,8 @@ t_pause() {
   "$CDX" pause d | grep -q "d is paused" || fail pause
   "$CDX" status | grep -q "paused until you resume" || fail "status: $("$CDX" status)"
   "$CDX" sync d 2>&1 | grep -q "cdx resume d" || fail "sync should say it is paused"
-  # Everything waits, but files that are online only still open.
+  # Everything waits.
   echo new > "$MNT/new"; echo 2 > "$L/2"; echo k > "$CLOUD/k/f"; "$CDX" keep d:k >/dev/null
-  [ "$(cat "$MNT/online")" = o ] || fail "cannot open an online file"
   sleep 9
   [ ! -s "$CLOUD/new" ] || fail "UPLOADED DURING THE PAUSE"
   [ ! -e "$CLOUD/m/2" ] || fail "synced a folder during the pause"
@@ -248,6 +247,11 @@ t_pause() {
   "$CDX" --json migrate status | grep -q '"state":"held"' || fail "the move goes on: $("$CDX" migrate status)"
   local a b; a=$(cat "$C2.parts"/* | wc -c); sleep 2; b=$(cat "$C2.parts"/* | wc -c); [ "$a" = "$b" ] || fail "the move still sends"
   wait_for 40 'cmp -s "$CLOUD/big" "$C2/big"'
+  # The drive that is read counts as well, for moves and copies.
+  cp "$CLOUD/big" "$CLOUD/big2"; "$CDX" migrate -b d:big2 e: >/dev/null || fail migrate2
+  "$CDX" pause d >/dev/null; wait_for 10 '"$CDX" --json migrate status | grep -q "\"state\":\"held\""'
+  "$CDX" copy d:online "$HOMEDIR/out" 2>&1 | grep -q "cdx resume d" || fail "copied from a paused drive"
+  "$CDX" resume >/dev/null; wait_for 40 'cmp -s "$CLOUD/big2" "$C2/big2"'
 }
 t_menu() {
   echo hi > "$CLOUD/here"; echo hi > "$CLOUD/it's a \"file\".txt"; start; cat "$MNT/"*.txt >/dev/null; sleep 6

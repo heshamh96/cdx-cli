@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -594,11 +595,15 @@ func (n *native) badges(ctx context.Context) {
 }
 
 func (n *native) status(k *node) string {
+	fetching := !k.Dir && n.d.isFetching(n.idx.path(k))
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if !k.Dir {
 		if n.busy[k.ID] > 0 {
 			return "uploading"
+		}
+		if fetching {
+			return "downloading"
 		}
 		if _, ok := n.local[k.ID]; ok {
 			return "local"
@@ -774,9 +779,12 @@ func (n *native) enforceLimit(a *state.Account) error {
 // since macOS only knows files of folders it has opened.
 func (n *native) missing(ctx context.Context, k *node) (ids []string, err error) {
 	if !k.Dir {
+		n.idx.mu.Lock()
+		fetching := n.d.isFetching(n.idx.path(k))
+		n.idx.mu.Unlock()
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		if _, ok := n.local[k.ID]; ok || time.Since(n.asked[k.ID]) < 5*time.Minute {
+		if _, ok := n.local[k.ID]; ok || time.Since(n.asked[k.ID]) < 5*time.Minute || fetching {
 			return nil, nil
 		}
 		return []string{k.ID}, nil
@@ -1114,41 +1122,72 @@ func (n *native) remove(ctx context.Context, k *node, recursive bool, base strin
 
 // contents sends a file. Its length must be known first, so that a broken
 // connection can't look like the end of the file.
+// contents sends a file. "from" and "ver" name a part that was received before a
+// break; the rest follows if the file is still the same. auto: macOS itself
+// wants it, and no person.
 func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
-	ctx := r.Context()
-	k, err := n.need(r.URL.Query().Get("id"))
+	q := r.URL.Query()
+	k, err := n.need(q.Get("id"))
 	if err != nil {
 		return err
 	}
-	// A pause stops files that are downloaded to be kept. Any other is wanted now.
+	n.idx.mu.Lock()
+	p := n.idx.path(k)
+	n.idx.mu.Unlock()
+	a, err := n.d.account()
+	if err != nil {
+		return err
+	}
 	n.mu.Lock()
 	_, asked := n.asked[k.ID]
 	n.mu.Unlock()
-	if asked {
-		w, done, ok := n.d.unpaused(ctx)
-		if !ok {
-			return errPaused
-		}
-		defer done()
-		ctx = w
-		defer func() {
-			if err != nil && n.d.Paused() {
-				err = errPaused
-			}
-		}()
+	ctx, end, err := n.d.fetching(r.Context(), p, k.Size, asked || q.Get("auto") == "1" || a.IsKept(p))
+	if err != nil {
+		return err
 	}
+	var from int64
+	var x *tracked
+	defer func() {
+		var done int64
+		if x != nil {
+			done = x.done()
+		}
+		if err = end(done, err); x != nil {
+			if err == error(errPaused) || err == error(errCancelled) {
+				x.drop()
+			} else {
+				x.end(err)
+			}
+		}
+		if err != nil && x != nil && x.sent {
+			// Too late for an answer. The extension asks for the reason.
+			fs.Errorf(nil, "cdx: sending %s: %v", p, err)
+			panic(http.ErrAbortHandler)
+		}
+	}()
 	o, k, err := n.stat(ctx, k)
 	if err != nil {
 		return err
 	}
-	in, err := operations.Open(ctx, o)
-	if err != nil {
-		return err
+	size, ver := o.Size(), url.QueryEscape(k.Ver)
+	if at, e := strconv.ParseInt(q.Get("from"), 10, 64); e == nil && at > 0 && at <= size && q.Get("ver") == ver {
+		from = at
 	}
-	defer in.Close()
-	x := n.d.track.start(o.Remote(), "down", o.Size())
-	defer func() { x.end(err) }()
-	size, body := o.Size(), io.Reader(counted{in, x})
+	x = n.d.track.start(p, "down", size)
+	x.set(from)
+	var body io.Reader = strings.NewReader("")
+	if from == 0 || from < size {
+		var opts []fs.OpenOption
+		if from > 0 {
+			opts = append(opts, &fs.SeekOption{Offset: from})
+		}
+		in, err := operations.Open(ctx, o, opts...)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		body = counted{until{ctx, in}, x}
+	}
 	if size < 0 {
 		tmp, err := os.CreateTemp("", "cdx")
 		if err != nil {
@@ -1164,17 +1203,44 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
 		}
 		body = tmp
 	}
-	n.arrived(k.ID)
-	b, _ := json.Marshal(n.item(k))
+	// macOS reads this once the file is complete, so it says so already.
+	it := n.item(k)
+	it.Here, it.Full = true, true
+	b, _ := json.Marshal(it)
 	w.Header().Set("X-Item", base64.StdEncoding.EncodeToString(b))
-	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	if _, err = io.Copy(w, body); err != nil {
-		fs.Errorf(nil, "cdx: sending %s: %v", o.Remote(), err)
-		panic(http.ErrAbortHandler)
+	w.Header().Set("X-Ver", ver)
+	w.Header().Set("X-From", strconv.FormatInt(from, 10))
+	w.Header().Set("Content-Length", strconv.FormatInt(size-from, 10))
+	x.sent = true
+	if c, err := io.Copy(w, body); err != nil {
+		return err
+	} else if c != size-from {
+		return io.ErrUnexpectedEOF
 	}
+	n.arrived(k.ID)
 	n.mu.Lock()
 	delete(n.asked, k.ID)
 	n.mu.Unlock()
+	return nil
+}
+
+// why tells the extension how a download ended that broke off.
+func (n *native) why(id string) error {
+	k, err := n.need(id)
+	if err != nil {
+		return err
+	}
+	n.idx.mu.Lock()
+	p := n.idx.path(k)
+	n.idx.mu.Unlock()
+	n.d.mu.Lock()
+	defer n.d.mu.Unlock()
+	if _, ok := n.d.fetches.stopped[p]; ok {
+		return errCancelled
+	}
+	if _, ok := n.d.fetches.held[p]; ok {
+		return errPaused
+	}
 	return nil
 }
 
@@ -1249,7 +1315,11 @@ func (n *native) present(r io.Reader) error {
 		if k := n.idx.get(id); k == nil || k.Dir {
 			continue
 		}
-		if now[id] = n.local[id]; now[id].IsZero() {
+		at, was := n.local[id]
+		if !was && n.d.isFetching(n.idx.path(n.idx.get(id))) {
+			continue // on its way, not here
+		}
+		if now[id] = at; !was {
 			now[id] = time.Now()
 			changed = append(changed, id)
 		}
@@ -1335,6 +1405,7 @@ func (d *Drive) Routes(mux *http.ServeMux, action func(name string, paths []stri
 		return ok, n.remove(r.Context(), k, q.Get("recursive") == "1", q.Get("base"))
 	})
 	on("POST /fp/present", func(r *http.Request) (any, error) { return ok, n.present(r.Body) })
+	on("GET /fp/why", func(r *http.Request) (any, error) { return ok, n.why(r.URL.Query().Get("id")) })
 	on("POST /fp/action", func(r *http.Request) (any, error) {
 		var ids []string
 		if err := json.NewDecoder(r.Body).Decode(&ids); err != nil {

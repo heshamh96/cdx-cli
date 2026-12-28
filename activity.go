@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,7 +53,11 @@ func describe(vs []activityView) string {
 			fmt.Fprintf(&b, "%s: %s\n", v.Name, v.pauseView)
 		}
 		for _, t := range v.Transfers {
-			fmt.Fprintf(&b, "%s: %s %s, %s of %s\n", v.Name, word[t.Direction], t.Path, size(t.Done), size(t.Size))
+			what := word[t.Direction]
+			if t.Paused {
+				what = "paused " + what
+			}
+			fmt.Fprintf(&b, "%s: %s %s, %s of %s\n", v.Name, what, t.Path, size(t.Done), size(t.Size))
 		}
 		for _, j := range v.Moves {
 			if !j.Finished() {
@@ -102,7 +107,7 @@ func activityCmd() *cobra.Command {
 			// Often enough for bars that move evenly, but only while they move.
 			wait := time.Second
 			for _, v := range vs {
-				if len(v.Transfers) > 0 {
+				if slices.ContainsFunc(v.Transfers, func(t drive.Transfer) bool { return !t.Paused }) {
 					wait = 250 * time.Millisecond
 				}
 			}

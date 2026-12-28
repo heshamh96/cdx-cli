@@ -241,7 +241,7 @@ func (s slow) RoundTrip(r *http.Request) (*http.Response, error) {
 func TestMeter(t *testing.T) {
 	var m meter
 	s := slow{make(chan struct{}), make(chan struct{})}
-	c := &http.Client{Transport: metered{s, &m}}
+	c := &http.Client{Transport: metered{s, &m, func() bool { return false }}}
 	at := func() int64 { // rclone says that all 8000 are done
 		ts := []Transfer{{Direction: "up", Size: 9000, Done: 8000}, {Direction: "down", Size: 9000, Done: 5}}
 		m.correct(ts)

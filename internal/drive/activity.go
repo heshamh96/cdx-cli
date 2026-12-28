@@ -22,6 +22,9 @@ type Transfer struct {
 	Done      int64     `json:"done"`
 	Ended     time.Time `json:"ended,omitzero"`
 	Error     string    `json:"error,omitempty"`
+	// A download that a pause cut off, and one that Cancel can end.
+	Paused     bool `json:"paused,omitempty"`
+	Cancelable bool `json:"cancelable,omitempty"`
 }
 
 type Activity struct {
@@ -46,6 +49,13 @@ type tracked struct {
 	Transfer
 	t     *tracker
 	exact bool // Done is what was sent, not what was read
+	sent  bool // the answer has begun
+}
+
+func (x *tracked) done() int64 {
+	x.t.mu.Lock()
+	defer x.t.mu.Unlock()
+	return x.Done
 }
 
 func (t *tracker) start(p, direction string, size int64) *tracked {
@@ -131,6 +141,7 @@ func (d *Drive) Activity() *Activity {
 			t.Done, _ = p["bytes"].(int64)
 			dst, _ := p["dstFs"].(string)
 			t.Direction = direction(dst)
+			t.Cancelable = dst == "" && d.native == nil // an app reads it
 			a.Transfers = append(a.Transfers, t)
 		}
 	}
@@ -138,6 +149,7 @@ func (d *Drive) Activity() *Activity {
 		d.meter.correct(a.Transfers)
 	}
 	a.Transfers = append(a.Transfers, moved...)
+	d.describeFetches(a)
 	for _, s := range stats.Transferred() {
 		if s.Checked || s.What != "transferring" || errors.Is(s.Error, context.Canceled) {
 			continue

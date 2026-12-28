@@ -21,6 +21,7 @@ cdx activity --watch        # what is uploading and downloading
 cdx ls google:Photos        # which files are on this device?
 cdx free google:Photos      # remove local copies, keep them online
 cdx keep google:Work        # always keep on this device
+cdx cancel google:big.mov   # end a download; the file stays online
 cdx delete google:old.pdf   # delete here and online; asks first
 cdx limit google 20G        # least recently used files are freed above this
 cdx mirror add onedrive:Docs ~/Docs-offline
@@ -56,7 +57,8 @@ Every path can be `account:path` or a real path inside the drive folder. Add `--
 
 - Changes you make stay on this device and are sent after the pause, also after a restart.
 - Moves, synced folders and files to keep wait too, and continue where they were.
-- Files that are online only still open, and commands such as `cdx copy` still work.
+- Nothing downloads during a pause. Running downloads stop, and continue where they were afterwards. Files that are online only do not open until you resume.
+- `cdx copy` does not use a paused drive.
 - On Linux, deleting and renaming still happens online at once.
 
 ## Right-click menu

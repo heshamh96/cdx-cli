@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/lib/rest"
 )
 
@@ -55,17 +56,42 @@ type upload struct {
 }
 
 // watch counts the uploads of f. Without it, progress is as rclone reports it.
-func (m *meter) watch(f fs.Fs) bool {
+// It also refuses to download files while paused, whoever reads them.
+func (m *meter) watch(f fs.Fs, paused func() bool) bool {
 	cs := clients(f)
 	for _, c := range cs {
-		c.Transport = metered{c.Transport, m}
+		c.Transport = metered{c.Transport, m, paused}
 	}
 	return len(cs) > 0
 }
 
 type metered struct {
 	http.RoundTripper
-	m *meter
+	m      *meter
+	paused func() bool
+}
+
+// isDownload recognizes requests for a file's contents.
+func isDownload(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	p := r.URL.Path
+	return r.URL.Query().Get("alt") == "media" || strings.Contains(p, "/export") || // Google
+		strings.HasSuffix(p, "/content") || strings.HasSuffix(p, "/contentStream") // OneDrive
+}
+
+// receiving ends a download when a pause begins.
+type receiving struct {
+	io.ReadCloser
+	paused func() bool
+}
+
+func (r receiving) Read(b []byte) (int, error) {
+	if r.paused() {
+		return 0, fserrors.NoRetryError(errPaused)
+	}
+	return r.ReadCloser.Read(b)
 }
 
 // block reads "bytes 0-99/1000", the part of a file that a request carries.
@@ -83,8 +109,16 @@ func (t metered) RoundTrip(req *http.Request) (*http.Response, error) {
 	if base == nil {
 		base = http.DefaultTransport
 	}
+	if isDownload(req) && t.paused() {
+		return nil, fserrors.NoRetryError(errPaused)
+	}
 	if !ok || req.Body == nil {
-		return base.RoundTrip(req)
+		res, err := base.RoundTrip(req)
+		// OneDrive sends files from another address, known only by the answer.
+		if err == nil && req.Method == http.MethodGet && !strings.Contains(res.Header.Get("Content-Type"), "json") {
+			res.Body = receiving{res.Body, t.paused}
+		}
+		return res, err
 	}
 	u := t.m.open(req.URL.String(), size)
 	r := *req

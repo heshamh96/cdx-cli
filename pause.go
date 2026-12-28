@@ -65,8 +65,8 @@ func pauseCmd() *cobra.Command {
 	c.Long = `Pause syncing of one drive, or of all of them.
 
 Changes on this device stay here and are sent after the pause. Moves, synced
-folders and files to keep wait too. You can still open files that are online
-only, and commands such as copy, delete and free still work.
+folders and files to keep wait too. Nothing downloads in the meantime, so files
+that are online only do not open. Commands such as ls, delete and free work.
 
 Without --for, the pause lasts until: cdx resume`
 	c.Example = "  cdx pause --for 2h\n  cdx pause google --for 24h\n  cdx pause"
