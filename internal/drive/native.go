@@ -88,12 +88,16 @@ func Window(args ...string) (answer string, ok bool, err error) {
 }
 
 func runHelper(helper string, args ...string) (string, error) {
+	return runHelperUntil(context.Background(), helper, args...)
+}
+
+func runHelperUntil(ctx context.Context, helper string, args ...string) (string, error) {
 	limit := 90 * time.Second
 	switch args[0] {
 	case "download", "ask", "folder": // people may take their time
 		limit = 6 * time.Hour
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	c := exec.CommandContext(ctx, helper, args...)
 	var msg strings.Builder
@@ -836,7 +840,7 @@ func (n *native) maintain(ctx context.Context, a *state.Account) error {
 			}
 			n.d.set("Downloading "+p, nil)
 			var out string
-			out, err = runHelper(n.helper, append([]string{"download", n.d.Name}, batch...)...)
+			out, err = runHelperUntil(ctx, n.helper, append([]string{"download", n.d.Name}, batch...)...)
 			n.mu.Lock()
 			for _, id := range strings.Fields(out) {
 				n.asked[id] = time.Now()

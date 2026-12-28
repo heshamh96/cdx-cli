@@ -290,3 +290,36 @@ func TestPausedTransport(t *testing.T) {
 		}
 	}
 }
+
+// Freeing or cancelling one file must not wait for the others that are kept.
+func TestFreeInterrupts(t *testing.T) {
+	m := newMac(t)
+	put(t, filepath.Join(m.cloud, "a"), "1")
+	put(t, filepath.Join(m.cloud, "b"), "1")
+	m.children("root")
+	// Its downloads take a minute.
+	if err := os.WriteFile(m.helper, []byte("#!/bin/sh\n[ $1 = download ] && exec sleep 60\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"a", "b"} {
+		if err := m.d.Keep(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ended := make(chan error, 1)
+	go func() { ended <- m.d.tend(t.Context()) }()
+	time.Sleep(300 * time.Millisecond)
+	began := time.Now()
+	if _, err := m.d.Free("a"); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took > 20*time.Second {
+		t.Fatal("waited", took)
+	}
+	if err := <-ended; err != nil {
+		t.Fatal("an interruption is no problem to show:", err)
+	}
+	if a, _ := m.d.account(); !slices.Equal(a.Kept, []string{"b"}) {
+		t.Fatal(a.Kept)
+	}
+}

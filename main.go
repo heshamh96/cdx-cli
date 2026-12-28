@@ -500,19 +500,38 @@ func newRoot() *cobra.Command {
 		}
 		return say(map[string]bool{"autostart": on}, "Autostart for %s is %s", args[0], args[1])
 	}}
-	open := &cobra.Command{Use: "open <account>", Short: "Open the drive in your file manager", Args: cobra.ExactArgs(1), RunE: func(_ *cobra.Command, args []string) error {
-		as, err := pick(args)
+	open := &cobra.Command{Use: "open <account>[:path]", Short: "Open a drive, folder or file", Args: cobra.ExactArgs(1), RunE: func(_ *cobra.Command, args []string) error {
+		name, p := args[0], ""
+		if strings.Contains(name, ":") {
+			var err error
+			if name, p, err = target(name); err != nil {
+				return err
+			}
+		}
+		as, err := pick([]string{name})
 		if err != nil {
 			return err
+		}
+		at := as[0].Mountpoint
+		if p != "" {
+			var es []drive.Entry
+			if err := service.Call(name, "GET", "/ls", p, &es); err != nil {
+				return err
+			}
+			// A file is listed as itself; opening it would fail with no reason.
+			if len(es) == 1 && es[0].Path == p && !es[0].Dir && as[0].IsPaused() && es[0].Status != "local" && es[0].Status != "uploading" {
+				return fmt.Errorf("syncing is paused, and this file is online only; resume syncing to open it")
+			}
+			at = filepath.Join(at, filepath.FromSlash(p))
 		}
 		bin := "xdg-open"
 		if runtime.GOOS == "darwin" {
 			bin = "open"
 		}
-		if err := exec.Command(bin, as[0].Mountpoint).Run(); err != nil {
+		if err := exec.Command(bin, at).Run(); err != nil {
 			return err
 		}
-		return say(map[string]bool{"ok": true}, "Opened %s", as[0].Mountpoint)
+		return say(map[string]bool{"ok": true}, "Opened %s", at)
 	}}
 	serve := &cobra.Command{Use: "serve <account>", Short: "Run a drive in the foreground (used by autostart)", Args: cobra.ExactArgs(1), RunE: func(_ *cobra.Command, args []string) error {
 		menuRefresh()

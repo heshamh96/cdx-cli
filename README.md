@@ -21,6 +21,7 @@ cdx activity --watch        # what is uploading and downloading
 cdx ls google:Photos        # which files are on this device?
 cdx free google:Photos      # remove local copies, keep them online
 cdx keep google:Work        # always keep on this device
+cdx open google:notes.pdf    # open a file, downloading it if needed
 cdx cancel google:big.mov   # end a download; the file stays online
 cdx delete google:old.pdf   # delete here and online; asks first
 cdx limit google 20G        # least recently used files are freed above this

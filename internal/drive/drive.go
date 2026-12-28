@@ -57,6 +57,7 @@ type Drive struct {
 	missing map[string]time.Time // kept paths that are gone; guarded by keepMu
 	mu      sync.Mutex
 	fetches fetches
+	tending context.CancelFunc // interrupts the downloads of kept files
 	lastErr string
 	busy    string
 }
@@ -451,6 +452,15 @@ func (d *Drive) Free(p string) (*FreeResult, error) {
 	if err := d.Exists(p); err != nil {
 		return nil, err
 	}
+	// Downloads of kept files may take hours. They step aside for this, and go
+	// on afterwards without the files under p.
+	d.halt(p, false)
+	d.mu.Lock()
+	if d.tending != nil {
+		d.tending()
+	}
+	d.mu.Unlock()
+	defer d.Kick()
 	d.keepMu.Lock()
 	defer d.keepMu.Unlock()
 	// Freeing always wins. If p is inside a kept folder, everything around it
@@ -494,7 +504,6 @@ func (d *Drive) Free(p string) (*FreeResult, error) {
 		return nil, err
 	}
 	r := &FreeResult{Skipped: []string{}}
-	d.halt(p, false)
 	if d.native != nil {
 		d.native.touch(append(append(around, a.Kept...), p)...)
 		return r, d.native.free(p, r)
@@ -791,6 +800,20 @@ func (d *Drive) maintain(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// tend is maintain that Free can interrupt.
+func (d *Drive) tend(ctx context.Context) error {
+	w, cancel := context.WithCancel(ctx)
+	defer cancel()
+	d.mu.Lock()
+	d.tending = cancel
+	d.mu.Unlock()
+	err := d.maintain(w)
+	if w.Err() != nil && ctx.Err() == nil {
+		return nil
+	}
+	return err
+}
+
 // Run keeps files, limits and mirrors up to date until ctx ends.
 func (d *Drive) Run(ctx context.Context) {
 	d.startMoves(ctx)
@@ -804,7 +827,7 @@ func (d *Drive) Run(ctx context.Context) {
 	for {
 		var err error
 		if w, done, ok := d.unpaused(ctx); ok {
-			err = errors.Join(d.maintain(w), d.syncMirrors(w))
+			err = errors.Join(d.tend(w), d.syncMirrors(w))
 			if done(); d.Paused() {
 				err = nil // cut off by the pause
 			}

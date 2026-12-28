@@ -47,6 +47,7 @@ t_write() {
   rm -r "$MNT/dir"; wait_for 20 '[ ! -d "$CLOUD/dir" ]'
 }
 t_keep() {
+  mkdir -p "$CLOUD/long"; for i in 1 2 3 4 5 6; do head -c 3000000 /dev/urandom > "$CLOUD/long/$i"; done
   mkdir "$CLOUD/k"; echo one > "$CLOUD/k/1"; echo two > "$CLOUD/k/2"; echo no > "$CLOUD/no"; start
   "$CDX" keep d:k >/dev/null || fail keep
   wait_for 20 '[ "$(status_of k | sort -u)" = local ]'
@@ -57,6 +58,9 @@ t_keep() {
   "$CDX" ls d:k/1 | grep -q kept && fail "a freed file is still marked"
   "$CDX" free d:k >/dev/null || fail "free kept folder"
   [ "$(status_of k | sort -u)" = online ] || fail "kept folder not freed"
+  # One file can be freed while a kept folder still downloads.
+  "$CDX" keep d:long >/dev/null; "$CDX" free d:long/6 >/dev/null || fail "free while downloading"
+  wait_for 40 '[ "$(status_of long/5)" = local ]'; [ "$(status_of long/6)" = online ] || fail "a freed file came back"
 }
 t_rename() {
   mkdir -p "$CLOUD/k/sub"; echo one > "$CLOUD/a"; echo two > "$CLOUD/k/sub/2"; start
