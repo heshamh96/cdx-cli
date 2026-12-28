@@ -1,0 +1,95 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/heshamh96/cdx-cli/internal/drive"
+	"github.com/heshamh96/cdx-cli/internal/service"
+)
+
+type activityView struct {
+	Running bool `json:"running"`
+	drive.Activity
+}
+
+func activities(args []string) ([]activityView, error) {
+	as, err := pick(args)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]activityView, len(as))
+	for i, a := range as {
+		v := &out[i]
+		v.Activity = drive.Activity{Name: a.Name, Transfers: []drive.Transfer{}, Recent: []drive.Transfer{}}
+		v.Running = service.Running(a.Name) && service.Call(a.Name, "GET", "/activity", "", &v.Activity) == nil
+	}
+	return out, nil
+}
+
+func describe(vs []activityView) string {
+	var b strings.Builder
+	word := map[string]string{"up": "uploading", "down": "downloading"}
+	past := map[string]string{"up": "uploaded", "down": "downloaded"}
+	for _, v := range vs {
+		if !v.Running {
+			fmt.Fprintf(&b, "%s: stopped\n", v.Name)
+			continue
+		}
+		if len(v.Transfers) == 0 {
+			fmt.Fprintf(&b, "%s: nothing on the way\n", v.Name)
+		}
+		for _, t := range v.Transfers {
+			fmt.Fprintf(&b, "%s: %s %s, %s of %s\n", v.Name, word[t.Direction], t.Path, size(t.Done), size(t.Size))
+		}
+		if v.Waiting > 0 {
+			fmt.Fprintf(&b, "%s: %d more waiting\n", v.Name, v.Waiting)
+		}
+		for _, t := range v.Recent {
+			what := past[t.Direction]
+			if t.Error != "" {
+				what = "could not finish " + word[t.Direction]
+			}
+			fmt.Fprintf(&b, "%s: %s %s at %s\n", v.Name, what, t.Path, t.Ended.Local().Format("15:04"))
+		}
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+func activityCmd() *cobra.Command {
+	var watch bool
+	c := &cobra.Command{Use: "activity [account]", Short: "Show files being uploaded and downloaded", Args: cobra.MaximumNArgs(1), RunE: func(_ *cobra.Command, args []string) error {
+		parent, last := os.Getppid(), ""
+		for {
+			vs, err := activities(args)
+			if err != nil && (!watch || len(args) > 0) {
+				return err
+			}
+			if vs == nil {
+				vs = []activityView{} // nobody signed in yet
+			}
+			b, err := json.Marshal(vs)
+			if err != nil {
+				return err
+			}
+			if string(b) != last {
+				last = string(b)
+				if err := say(vs, "%s", describe(vs)); err != nil {
+					return err
+				}
+			}
+			// Stop with the program that asked, such as the desktop app.
+			if !watch || os.Getppid() != parent {
+				return nil
+			}
+			time.Sleep(time.Second)
+		}
+	}}
+	c.Flags().BoolVarP(&watch, "watch", "w", false, "keep showing changes")
+	return c
+}

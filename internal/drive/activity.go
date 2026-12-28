@@ -1,0 +1,142 @@
+package drive
+
+import (
+	"io"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
+	"github.com/rclone/rclone/fs/rc"
+)
+
+// Transfer is one file on its way to or from the cloud.
+type Transfer struct {
+	Path      string    `json:"path"`
+	Direction string    `json:"direction"` // up, down
+	Size      int64     `json:"size"`
+	Done      int64     `json:"done"`
+	Ended     time.Time `json:"ended,omitzero"`
+	Error     string    `json:"error,omitempty"`
+}
+
+type Activity struct {
+	Name      string     `json:"name"`
+	Transfers []Transfer `json:"transfers"`
+	Recent    []Transfer `json:"recent"`  // newest first
+	Waiting   int        `json:"waiting"` // changes not started yet
+	Error     string     `json:"error"`
+}
+
+const recentMax = 10
+
+// tracker follows the transfers cdx does itself, for the drive in Finder.
+type tracker struct {
+	mu     sync.Mutex
+	live   []*tracked
+	recent []Transfer
+}
+
+type tracked struct {
+	Transfer
+	t *tracker
+}
+
+func (t *tracker) start(p, direction string, size int64) *tracked {
+	x := &tracked{Transfer{Path: p, Direction: direction, Size: size}, t}
+	t.mu.Lock()
+	t.live = append(t.live, x)
+	t.mu.Unlock()
+	return x
+}
+
+func (x *tracked) end(err error) {
+	x.t.mu.Lock()
+	defer x.t.mu.Unlock()
+	x.t.live = slices.DeleteFunc(x.t.live, func(y *tracked) bool { return y == x })
+	x.Ended = time.Now()
+	if err != nil {
+		x.Error = err.Error()
+	}
+	x.t.recent = append(x.t.recent, x.Transfer)
+	if n := len(x.t.recent) - recentMax; n > 0 {
+		x.t.recent = slices.Delete(x.t.recent, 0, n)
+	}
+}
+
+type counted struct {
+	io.Reader
+	x *tracked
+}
+
+func (c counted) Read(b []byte) (int, error) {
+	n, err := c.Reader.Read(b)
+	c.x.t.mu.Lock()
+	c.x.Done += int64(n)
+	c.x.t.mu.Unlock()
+	return n, err
+}
+
+func (d *Drive) Activity() *Activity {
+	a := &Activity{Name: d.Name, Transfers: []Transfer{}, Recent: []Transfer{}}
+	d.track.mu.Lock()
+	for _, x := range d.track.live {
+		a.Transfers = append(a.Transfers, x.Transfer)
+	}
+	a.Recent = append(a.Recent, d.track.recent...)
+	d.track.mu.Unlock()
+
+	// The mounted drive and synced folders go through rclone.
+	here := strings.TrimSuffix(fs.ConfigString(d.fs), "/")
+	direction := func(dst string) string {
+		if dst != "" && strings.HasPrefix(dst, here) {
+			return "up"
+		}
+		return "down"
+	}
+	stats := accounting.GlobalStats()
+	if s, err := stats.RemoteStats(false); err == nil {
+		live, _ := s["transferring"].([]rc.Params)
+		for _, p := range live {
+			t := Transfer{}
+			t.Path, _ = p["name"].(string)
+			t.Size, _ = p["size"].(int64)
+			t.Done, _ = p["bytes"].(int64)
+			dst, _ := p["dstFs"].(string)
+			t.Direction = direction(dst)
+			a.Transfers = append(a.Transfers, t)
+		}
+	}
+	for _, s := range stats.Transferred() {
+		if s.Checked || s.What != "transferring" {
+			continue
+		}
+		t := Transfer{Path: s.Name, Direction: direction(s.DstFs), Size: s.Size, Done: s.Bytes, Ended: s.CompletedAt}
+		if s.Error != nil {
+			t.Error = s.Error.Error()
+		}
+		a.Recent = append(a.Recent, t)
+	}
+	slices.SortStableFunc(a.Recent, func(x, y Transfer) int { return y.Ended.Compare(x.Ended) })
+	seen := map[string]bool{}
+	a.Recent = slices.DeleteFunc(a.Recent, func(t Transfer) bool {
+		k := t.Direction + t.Path
+		if seen[k] {
+			return true // a file can be fetched in several parts
+		}
+		seen[k] = true
+		return false
+	})
+	a.Recent = a.Recent[:min(len(a.Recent), recentMax)]
+	if d.native != nil {
+		d.native.mu.Lock()
+		a.Waiting = max(0, d.native.pending-len(d.native.busy))
+		d.native.mu.Unlock()
+	}
+	d.mu.Lock()
+	a.Error = d.lastErr
+	d.mu.Unlock()
+	return a
+}

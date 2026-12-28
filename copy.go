@@ -91,7 +91,7 @@ func settle(p place) error {
 			return nil
 		}
 		if i == 600 {
-			return fmt.Errorf("%s still has %d files uploading; try again later", p.account.Name, s.Uploading)
+			return fmt.Errorf("%s has %d changes that are not online yet; try again later", p.account.Name, s.Uploading)
 		}
 		time.Sleep(time.Second)
 	}
@@ -163,7 +163,7 @@ func copyTo(ctx context.Context, from, into string, recursive, overwrite, progre
 		err = sync.CopyDir(ctx, fdst, fsrc, true)
 	}
 	if dst.account != nil && service.Running(dst.account.Name) {
-		_ = service.Call(dst.account.Name, "POST", "/refresh", "", nil)
+		_ = service.Call(dst.account.Name, "POST", "/refresh", dst.path, nil)
 	}
 	if errors.Is(err, fs.ErrorImmutableModified) {
 		err = errors.New("different files with the same name are already there, and were left alone; use --overwrite to replace them")

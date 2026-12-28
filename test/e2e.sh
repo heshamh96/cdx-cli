@@ -146,6 +146,15 @@ t_busy() {
   [ "$(cat "$MNT/a")" = hi ] || fail "unreadable"
   kill $p
 }
+t_activity() {
+  head -c 40000000 /dev/urandom > "$CLOUD/big.bin"; start
+  "$CDX" activity --watch > "$HOMEDIR/act" & local p=$!
+  cat "$MNT/big.bin" >/dev/null; cp "$CLOUD/big.bin" "$MNT/up.bin"
+  wait_for 30 '"$CDX" activity | grep -q "uploaded up.bin"'
+  "$CDX" activity | grep -q "downloaded big.bin" || fail "download not listed: $("$CDX" activity)"
+  "$CDX" --json activity | grep -q '"direction":"up"' || fail json
+  kill $p; grep -q "nothing on the way" "$HOMEDIR/act" || fail watch
+}
 t_errors() {
   "$CDX" status 2>&1 | grep -q "no accounts yet" || fail "empty status"
   [ "$("$CDX" --json status)" = "[]" ] || fail "json empty"
@@ -165,7 +174,7 @@ run() {
   trap '"$CDX" down d >/dev/null 2>&1' EXIT
   "t_$1"
 }
-tests=${TESTS:-"free open_file write keep rename limit restart mirror copy menu busy errors"}
+tests=${TESTS:-"free open_file write keep rename limit restart mirror copy menu busy activity errors"}
 for t in $tests; do ( run "$t" ) > "$BASE/$t.log" 2>&1 & eval "p_$t=$!"; done
 bad=0
 for t in $tests; do

@@ -37,6 +37,7 @@ const (
 )
 
 type Drive struct {
+	track   tracker
 	Name    string
 	fs      fs.Fs
 	vfs     *vfs.VFS
@@ -72,7 +73,8 @@ type Status struct {
 	Used       int64  `json:"cloudUsed"`
 	Total      int64  `json:"cloudTotal"`
 	Local      int64  `json:"localUsed"`
-	Uploading  int    `json:"uploading"`
+	Uploading  int    `json:"uploading"` // changes not online yet
+	Moving     int    `json:"moving"`    // files being sent right now
 	Activity   string `json:"activity"`
 	Error      string `json:"error"`
 }
@@ -522,8 +524,13 @@ func (d *Drive) Unkeep(p string) error {
 }
 
 // Refresh forgets cached folder listings after files were added online.
-func (d *Drive) Refresh() {
+// Refresh looks for changes online, at once if it is told where.
+func (d *Drive) Refresh(ctx context.Context, p string) {
 	if d.native != nil {
+		if p != "" {
+			d.native.refreshUnder(ctx, p)
+			return
+		}
 		d.native.refreshAll()
 		return
 	}
@@ -696,6 +703,11 @@ func (d *Drive) Status() *Status {
 	d.mu.Lock()
 	s.Activity, s.Error = d.busy, d.lastErr
 	d.mu.Unlock()
+	for _, t := range d.Activity().Transfers {
+		if t.Direction == "up" {
+			s.Moving++
+		}
+	}
 	return s
 }
 

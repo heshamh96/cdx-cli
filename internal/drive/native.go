@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -46,8 +47,8 @@ type native struct {
 	asked   map[string]time.Time // downloads macOS was asked for
 	busy    map[string]int       // uploads in progress
 	pending int                  // changes macOS has yet to hand over
-	stale   map[string]bool      // folders to list again
-	wake    chan struct{}
+	stale   queue                // folders that changed online
+	all     queue                // every folder, after a start
 }
 
 const appHelper = "/Applications/Cloud-Drive-X.app/Contents/MacOS/cdx-files"
@@ -135,7 +136,7 @@ func (d *Drive) Attach(helper string, a *state.Account, label string) (ok bool, 
 	if err != nil {
 		return false, err
 	}
-	n := &native{d: d, helper: helper, idx: idx, local: map[string]time.Time{}, asked: map[string]time.Time{}, busy: map[string]int{}, stale: map[string]bool{}, wake: make(chan struct{}, 1)}
+	n := &native{d: d, helper: helper, idx: idx, local: map[string]time.Time{}, asked: map[string]time.Time{}, busy: map[string]int{}, stale: newQueue(), all: newQueue()}
 	if n.path, err = runHelper(helper, "add", a.Name, label); err != nil {
 		return false, errors.Join(err, idx.db.Close())
 	}
@@ -170,72 +171,123 @@ func (n *native) close() error {
 	return errors.Join(err, n.idx.db.Close())
 }
 
+// queue holds folders to list again.
+type queue struct {
+	ids  map[string]bool // under the drive's lock
+	wake chan struct{}
+}
+
+func newQueue() queue { return queue{map[string]bool{}, make(chan struct{}, 1)} }
+
+func (n *native) push(q *queue, ids ...string) {
+	n.mu.Lock()
+	for _, id := range ids {
+		q.ids[id] = true
+	}
+	n.mu.Unlock()
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
 // watch lists folders again when something changed online.
 func (n *native) watch(ctx context.Context) {
 	go n.badges(ctx)
 	n.signal()
+	// Checking a big drive takes minutes; fresh changes don't wait for it.
+	go n.work(ctx, &n.stale)
+	go n.work(ctx, &n.all)
 	n.refreshAll()
-	every := 5 * time.Minute
 	if notify := n.d.fs.Features().ChangeNotify; notify != nil {
 		poll := make(chan time.Duration, 1)
 		poll <- time.Duration(vfscommon.Opt.PollInterval)
 		notify(ctx, func(p string, _ fs.EntryType) { n.changed(p) }, poll)
-	} else {
-		every = 3 * time.Second // only the local test drive
+		return
 	}
-	t := time.NewTicker(every)
-	defer t.Stop()
+	for ctx.Err() == nil { // only the local test drive
+		time.Sleep(3 * time.Second)
+		n.refreshAll()
+	}
+}
+
+func (n *native) work(ctx context.Context, q *queue) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-			if every < time.Minute {
-				n.refreshAll()
-			}
-		case <-n.wake:
+		case <-q.wake:
 			time.Sleep(time.Second) // changes come in bursts
 		}
-		n.mu.Lock()
-		dirs := n.stale
-		n.stale = map[string]bool{}
-		n.mu.Unlock()
-		var g sync.WaitGroup
-		var news bool
-		slot := make(chan struct{}, 4)
-		for id := range dirs {
-			g.Add(1)
-			slot <- struct{}{}
-			go func() {
-				defer func() { <-slot; g.Done() }()
-				c, err := n.refresh(ctx, id)
-				if err != nil && ctx.Err() == nil && !gone(err) {
-					fs.Errorf(nil, "cdx: refresh: %v", err)
+		for ctx.Err() == nil {
+			var ids []string
+			n.mu.Lock()
+			for id := range q.ids {
+				if ids = append(ids, id); len(ids) == 50 {
+					break
 				}
-				n.mu.Lock()
-				news = news || c
-				n.mu.Unlock()
-			}()
-		}
-		g.Wait()
-		if news {
-			n.signal()
-			n.d.Kick() // kept folders may have new files
+			}
+			for _, id := range ids {
+				delete(q.ids, id)
+			}
+			n.mu.Unlock()
+			if len(ids) == 0 {
+				break
+			}
+			n.relist(ctx, ids)
 		}
 	}
 }
 
-func (n *native) mark(ids ...string) {
-	n.mu.Lock()
+// relist lists folders online and tells macOS what is new.
+func (n *native) relist(ctx context.Context, ids []string) {
+	var g sync.WaitGroup
+	var news atomic.Bool
+	slot := make(chan struct{}, 4)
 	for _, id := range ids {
-		n.stale[id] = true
+		slot <- struct{}{}
+		g.Go(func() {
+			defer func() { <-slot }()
+			c, err := n.refresh(ctx, id)
+			if err != nil && ctx.Err() == nil && !gone(err) {
+				fs.Errorf(nil, "cdx: refresh: %v", err)
+			}
+			if c {
+				news.Store(true)
+			}
+		})
 	}
-	n.mu.Unlock()
-	select {
-	case n.wake <- struct{}{}:
-	default:
+	g.Wait()
+	if news.Load() {
+		n.signal()
+		n.d.Kick() // kept folders may have new files
 	}
 }
+
+// refreshUnder lists a folder and all known folders in it, right away.
+func (n *native) refreshUnder(ctx context.Context, p string) {
+	p = strings.Trim(p, "/")
+	n.idx.mu.Lock()
+	ids := map[string]bool{}
+	k, rest := n.idx.find(p)
+	if k.Listed {
+		ids[k.ID] = true
+	}
+	if up := n.idx.get(k.Parent); rest == "" && up != nil && up.Listed {
+		ids[up.ID] = true
+	}
+	if rest == "" {
+		for id, c := range n.idx.nodes {
+			if c.Dir && c.Listed && !c.Gone && state.Under(n.idx.path(c), p) {
+				ids[id] = true
+			}
+		}
+	}
+	n.idx.mu.Unlock()
+	n.relist(ctx, slices.Collect(maps.Keys(ids)))
+}
+
+func (n *native) mark(ids ...string) { n.push(&n.stale, ids...) }
 
 func (n *native) changed(p string) {
 	n.idx.mu.Lock()
@@ -262,7 +314,7 @@ func (n *native) refreshAll() {
 		}
 	}
 	n.idx.mu.Unlock()
-	n.mark(ids...)
+	n.push(&n.all, ids...)
 }
 
 func gone(err error) bool {
@@ -829,7 +881,9 @@ func (n *native) create(r *http.Request) (*item, error) {
 		return &it, nil
 	}
 	defer n.working("new " + p)()
-	o, err := n.d.fs.Put(ctx, r.Body, source(r, p))
+	x := n.d.track.start(p, "up", r.ContentLength)
+	o, err := n.d.fs.Put(ctx, counted{r.Body, x}, source(r, p))
+	x.end(err)
 	if err != nil {
 		return nil, err
 	}
@@ -920,7 +974,9 @@ func (n *native) modify(r *http.Request) (*modified, error) {
 			if err != nil {
 				return nil, err
 			}
-			c, err := n.d.fs.Put(ctx, r.Body, source(r, p))
+			x := n.d.track.start(p, "up", r.ContentLength)
+			c, err := n.d.fs.Put(ctx, counted{r.Body, x}, source(r, p))
+			x.end(err)
 			if err != nil {
 				return nil, err
 			}
@@ -930,7 +986,10 @@ func (n *native) modify(r *http.Request) (*modified, error) {
 			k, out.Refetch = cur, true
 			defer func() { go n.signal() }()
 		} else {
-			if err := o.Update(ctx, r.Body, source(r, o.Remote())); err != nil {
+			x := n.d.track.start(o.Remote(), "up", r.ContentLength)
+			err := o.Update(ctx, counted{r.Body, x}, source(r, o.Remote()))
+			x.end(err)
+			if err != nil {
 				return nil, err
 			}
 			if k, err = n.record(ctx, parent, o, k.ID); err != nil {
@@ -988,7 +1047,7 @@ func (n *native) remove(ctx context.Context, k *node, recursive bool, base strin
 
 // contents sends a file. Its length must be known first, so that a broken
 // connection can't look like the end of the file.
-func (n *native) contents(w http.ResponseWriter, r *http.Request) error {
+func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
 	ctx := r.Context()
 	k, err := n.need(r.URL.Query().Get("id"))
 	if err != nil {
@@ -1003,7 +1062,9 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	defer in.Close()
-	size, body := o.Size(), io.Reader(in)
+	x := n.d.track.start(o.Remote(), "down", o.Size())
+	defer func() { x.end(err) }()
+	size, body := o.Size(), io.Reader(counted{in, x})
 	if size < 0 {
 		tmp, err := os.CreateTemp("", "cdx")
 		if err != nil {
@@ -1011,7 +1072,7 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) error {
 		}
 		defer os.Remove(tmp.Name())
 		defer tmp.Close()
-		if size, err = io.Copy(tmp, in); err != nil {
+		if size, err = io.Copy(tmp, body); err != nil {
 			return err
 		}
 		if _, err = tmp.Seek(0, io.SeekStart); err != nil {
@@ -1023,7 +1084,7 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) error {
 	b, _ := json.Marshal(n.item(k))
 	w.Header().Set("X-Item", base64.StdEncoding.EncodeToString(b))
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	if _, err := io.Copy(w, body); err != nil {
+	if _, err = io.Copy(w, body); err != nil {
 		fs.Errorf(nil, "cdx: sending %s: %v", o.Remote(), err)
 		panic(http.ErrAbortHandler)
 	}

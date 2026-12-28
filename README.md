@@ -17,6 +17,7 @@ Prefer windows and buttons? [Cloud-Drive-X](https://github.com/heshamh96/Cloud-D
 cdx login google            # or: cdx login onedrive
 cdx up                      # the drives appear in your home folder
 cdx status
+cdx activity --watch        # what is uploading and downloading
 cdx ls google:Photos        # which files are on this device?
 cdx free google:Photos      # remove local copies, keep them online
 cdx keep google:Work        # always keep on this device

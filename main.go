@@ -202,7 +202,7 @@ func newRoot() *cobra.Command {
 				return err
 			}
 			if s.Uploading > 0 {
-				return fmt.Errorf("%d files are still uploading; try again when they finish", s.Uploading)
+				return fmt.Errorf("%d changes are not online yet; try again when they are", s.Uploading)
 			}
 		}
 		if err := service.Down(n); err != nil {
@@ -253,8 +253,10 @@ func newRoot() *cobra.Command {
 				if v.Live.Activity != "" {
 					r[2] = v.Live.Activity
 				}
-				if v.Live.Uploading > 0 {
-					r[2] = fmt.Sprintf("uploading %d", v.Live.Uploading)
+				if v.Live.Moving > 0 {
+					r[2] = fmt.Sprintf("uploading %d", v.Live.Moving)
+				} else if v.Live.Uploading > 0 {
+					r[2] = "syncing" // also small changes, such as dates
 				}
 			}
 			rows = append(rows, r)
@@ -461,7 +463,7 @@ func newRoot() *cobra.Command {
 		return service.Serve(args[0])
 	}}
 
-	root.AddCommand(li, logout, status, ls, free,
+	root.AddCommand(li, logout, status, activityCmd(), ls, free,
 		each("up", "Start drives", "%s is running", service.Up),
 		each("down", "Stop drives", "%s is stopped", service.Down),
 		each("sync", "Check for work now", "%s is checking", func(n string) error { return service.Call(n, "POST", "/sync", "", nil) }),
