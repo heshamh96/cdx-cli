@@ -1,11 +1,14 @@
 # Builds the Linux downloads of cdx and Cloud-Drive-X with the real sign-in keys.
-# Started by hand; it publishes nothing. scripts/release.sh collects the results.
+# Started by hand. It publishes nothing, unless "publish" is on: then the update
+# address that installed Flatpaks look at gets the new version.
 name: Release build
 on:
   workflow_dispatch:
     inputs:
       version: {description: "Version, such as 0.1.0", required: true}
+      publish: {description: "Put it on the update address", type: boolean, default: false}
 permissions: {contents: read}
+env: {UPDATES: "https://heshamh96.github.io/cdx-cli"}
 jobs:
   linux:
     strategy: {fail-fast: false, matrix: {include: [{os: ubuntu-24.04, arch: x86_64, go: amd64}, {os: ubuntu-24.04-arm, arch: aarch64, go: arm64}]}}
@@ -42,15 +45,59 @@ jobs:
           tar czf "out/cdx-$VERSION-linux-${{ matrix.go }}.tar.gz" cdx LICENSE README.md
           cp cdx packaging/flatpak/cdx
           flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse --repo=repo build-cdx packaging/flatpak/net.meta_thinking.cdx.yml
-          flatpak build-bundle repo "out/cdx-$VERSION-${{ matrix.arch }}.flatpak" net.meta_thinking.cdx --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
+          flatpak build-bundle repo "out/cdx-$VERSION-${{ matrix.arch }}.flatpak" net.meta_thinking.cdx --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo --repo-url="$UPDATES/repo" --gpg-keys=packaging/flatpak/updates.gpg
       - name: Cloud-Drive-X
         run: |
           cd app && npm ci && npm run cdx && npm test && npx tauri build --no-bundle
           mkdir -p packaging/flatpak/bin
           cp src-tauri/target/release/{cloud-drive-x,cdx} ../packaging/flatpak/fusermount3 packaging/flatpak/bin/
           cd .. && flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse --repo=repo build-app app/packaging/flatpak/net.meta_thinking.CloudDriveX.yml
-          flatpak build-bundle repo "out/Cloud-Drive-X-$VERSION-${{ matrix.arch }}.flatpak" net.meta_thinking.CloudDriveX --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
+          flatpak build-bundle repo "out/Cloud-Drive-X-$VERSION-${{ matrix.arch }}.flatpak" net.meta_thinking.CloudDriveX --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo --repo-url="$UPDATES/repo" --gpg-keys=packaging/flatpak/updates.gpg
       - run: test/flatpak.sh out/cdx-*.flatpak net.meta_thinking.cdx
       - run: rm -rf ~/flatpak-cloud && test/flatpak.sh out/Cloud-Drive-X-*.flatpak net.meta_thinking.CloudDriveX
       - uses: actions/upload-artifact@v4
         with: {name: "release-${{ matrix.arch }}", path: out}
+      - run: tar cf repo.tar repo
+      - uses: actions/upload-artifact@v4
+        with: {name: "repo-${{ matrix.arch }}", path: repo.tar, retention-days: 5}
+  updates:
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env: {KEY: "${{ secrets.CDX_FLATPAK_KEY }}"}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with: {pattern: repo-*, path: parts}
+      - run: sudo apt-get update -qq && sudo apt-get install -yqq flatpak ostree fuse3
+      - name: Join and sign
+        run: |
+          mkdir site && ostree init --mode=archive --repo=site/repo
+          for p in parts/*/; do tar xf "$p/repo.tar" -C "$p"; for ref in $(ostree refs --repo="$p/repo" | grep ^app/); do ostree pull-local --repo=site/repo "$p/repo" "$ref"; done; done
+          gpg --batch --quiet --import <<< "$KEY"
+          id=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+          flatpak build-sign --gpg-sign="$id" site/repo
+          flatpak build-update-repo --gpg-sign="$id" --generate-static-deltas --title="Cloud-Drive-X" --default-branch=master site/repo
+          packaging/flatpak/refs.sh "$UPDATES" site
+          ostree refs --repo=site/repo; du -sh site; find site -type f | wc -l
+      - name: Install from it, with the signature checked
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
+          python3 -m http.server 8000 -d site > /dev/null 2>&1 &
+          sleep 1; mkdir try; packaging/flatpak/refs.sh http://localhost:8000 try
+          flatpak remote-add --user flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive --from try/cdx.flatpakref
+          flatpak run net.meta_thinking.cdx --version | grep -F "${{ inputs.version }}"
+          flatpak remotes --user -d | grep -v flathub
+          flatpak remote-ls --user --columns=application,arch "$(flatpak remotes --user --columns=name | grep -v flathub)" | grep CloudDriveX
+      - uses: actions/upload-pages-artifact@v4
+        with: {path: site}
+  publish:
+    if: inputs.publish
+    needs: updates
+    runs-on: ubuntu-24.04
+    permissions: {pages: write, id-token: write}
+    environment: {name: github-pages}
+    steps:
+      - uses: actions/deploy-pages@v4

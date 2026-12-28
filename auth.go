@@ -113,8 +113,11 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 			opt.NonInteractive = true
 			params["config_is_local"] = "true"
 			params["auth_url"] = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?prompt=select_account"
-			// rclone's usual permissions plus User.Read, to learn the email.
-			params["access_scopes"] = "User.Read Files.Read Files.ReadWrite Files.Read.All Files.ReadWrite.All Sites.Read.All offline_access"
+			// Only the user's own files, and User.Read to learn the email. Many
+			// companies let nobody but an admin approve the permissions ending in
+			// .All that rclone asks for; without them, folders of other people
+			// that were added to this OneDrive may not open.
+			params["access_scopes"] = "User.Read Files.ReadWrite offline_access"
 		}
 		if kind == "google" {
 			params["auth_url"] = "https://accounts.google.com/o/oauth2/auth?prompt=select_account"
