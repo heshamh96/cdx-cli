@@ -1,4 +1,4 @@
-// Package drive runs one account: its mount, local cache and mirrors.
+// Package drive runs one account: its mount and local cache.
 package drive
 
 import (
@@ -96,7 +96,7 @@ type Status struct {
 	Version    string `json:"version"` // of the program that runs the drive
 }
 
-// meta mirrors the JSON rclone saves beside each cached file.
+// meta matches the JSON rclone saves beside each cached file.
 type meta struct {
 	ModTime time.Time
 	ATime   time.Time
@@ -753,15 +753,6 @@ func (d *Drive) Delete(ctx context.Context, p string) error {
 	if err := d.Exists(p); err != nil {
 		return err
 	}
-	a, err := d.account()
-	if err != nil {
-		return err
-	}
-	for _, m := range a.Mirrors {
-		if state.Under(m.Remote, p) {
-			return fmt.Errorf("%s is synced with %s; stop syncing it first", m.Remote, m.Local)
-		}
-	}
 	d.halt(p, false)
 	if d.native != nil {
 		k, err := d.native.lookup(ctx, p)
@@ -1044,7 +1035,7 @@ func (d *Drive) tend(ctx context.Context) error {
 	return err
 }
 
-// Run keeps files, limits and mirrors up to date until ctx ends.
+// Run keeps files and limits up to date until ctx ends.
 func (d *Drive) Run(ctx context.Context) {
 	d.mu.Lock()
 	d.running = ctx
@@ -1061,7 +1052,7 @@ func (d *Drive) Run(ctx context.Context) {
 	for {
 		var err error
 		if w, done, ok := d.unpaused(ctx); ok {
-			err = errors.Join(d.tend(w), d.syncMirrors(w))
+			err = d.tend(w)
 			if done(); d.Paused() {
 				err = nil // cut off by the pause
 			}

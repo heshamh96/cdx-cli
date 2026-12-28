@@ -45,6 +45,13 @@ t_write() {
   wait_for 40 '[ "$(cat "$CLOUD/n.txt" 2>/dev/null)" = hello ]'
   mv "$MNT/n.txt" "$MNT/m.txt"; wait_for 20 '[ -f "$CLOUD/m.txt" ] && [ ! -f "$CLOUD/n.txt" ]'
   rm -r "$MNT/dir"; wait_for 20 '[ ! -d "$CLOUD/dir" ]'
+  # Every way programs save a file reaches the cloud: in place, by putting a new
+  # file over it, and with a backup of the old one.
+  echo more >> "$MNT/m.txt"; wait_for 20 '[ "$(cat "$CLOUD/m.txt")" = "hello
+more" ]'
+  echo swap > "$MNT/.m.new"; mv "$MNT/.m.new" "$MNT/m.txt"; wait_for 20 '[ "$(cat "$CLOUD/m.txt")" = swap ]'
+  echo backup > "$MNT/.m.new"; mv "$MNT/m.txt" "$MNT/m.bak"; mv "$MNT/.m.new" "$MNT/m.txt"; rm "$MNT/m.bak"
+  wait_for 20 '[ "$(cat "$CLOUD/m.txt")" = backup ]'; wait_for 20 '[ "$(ls -A "$CLOUD")" = m.txt ]'
 }
 t_keep() {
   mkdir -p "$CLOUD/long"; for i in 1 2 3 4 5 6; do head -c 3000000 /dev/urandom > "$CLOUD/long/$i"; done
@@ -126,8 +133,6 @@ t_delete() {
   [ ! -e "$CLOUD/dir" ] || fail "folder still online"; wait_for 12 '[ ! -e "$MNT/dir" ]'
   grep -q '"dir"' "$CDX_HOME/state.json" && fail "kept mark stayed"
   "$CDX" delete -y d: >/dev/null 2>&1 && fail "deleted the drive"; [ -f "$CLOUD/c" ] || fail "LOST A FILE"
-  "$CDX" mirror add d:m "$HOMEDIR/local" >/dev/null || fail mirror
-  "$CDX" delete -y d:m 2>&1 | grep -q "stop syncing" || fail "deleted a synced folder"
 }
 t_logout() {
   echo x > "$CLOUD/x"; start; cat "$MNT/x" >/dev/null; local v m; v=$(find "$CDX_HOME/cache/vfs" -name x); m=${v/\/vfs\//\/vfsMeta\/}; [ -f "$v" ] && [ -f "$m" ] || fail "no copy to start with"
@@ -151,16 +156,6 @@ t_signin() {
   (trap '' TERM; "$CDX" --json login google --name three --client-id x --client-secret y --no-browser 2>"$HOMEDIR/three" & sleep 3)
   wait_for 20 "! $port"; grep -q "app was closed" "$HOMEDIR/three" || fail "left behind"
   [ -z "$(grep '^\[' "$CDX_HOME/accounts.conf" | grep -v two)" ] || fail "unfinished accounts stayed"
-}
-t_mirror() {
-  mkdir "$CLOUD/m"; echo a > "$CLOUD/m/a"; start; L="$HOMEDIR/local"
-  "$CDX" mirror add d:m "$L" >/dev/null || fail add
-  wait_for 40 '[ -f "$L/a" ]'; wait_for 40 'grep -q "\"ready\": true" "$CDX_HOME/state.json"'
-  echo b > "$L/b"; "$CDX" sync d >/dev/null; wait_for 40 '[ -f "$CLOUD/m/b" ]'
-  sleep 1.1; echo cloud-edit > "$CLOUD/m/a"; echo local-edit-longer > "$L/a"; "$CDX" sync d >/dev/null
-  wait_for 40 '[ "$(cat "$L"/a* 2>/dev/null | sort | tr "\n" " ")" = "cloud-edit local-edit-longer " ]'
-  mv "$L" "$L.unplugged"; "$CDX" sync d >/dev/null; sleep 3
-  [ -f "$CLOUD/m/b" ] || fail "MISSING LOCAL FOLDER DELETED ONLINE FILES"
 }
 t_copy() {
   C2="$HOMEDIR/cloud2"; mkdir -p "$C2" "$CLOUD/p/sub"; echo 1 > "$CLOUD/p/1"; echo 2 > "$CLOUD/p/sub/2"; echo f > "$CLOUD/f"; start
@@ -229,19 +224,16 @@ t_migrate() {
   "$CDX" migrate -r -b d: e:all >/dev/null; wait_for 20 '[ "$(cat "$C2/all/f" 2>/dev/null)" = f ]' # a whole drive
 }
 t_pause() {
-  local L="$HOMEDIR/local" C2="$HOMEDIR/cloud2"; mkdir -p "$L" "$C2" "$CLOUD/m" "$CLOUD/k"; echo 1 > "$CLOUD/m/1"; echo o > "$CLOUD/online"; start
-  "$CDX" mirror add d:m "$L" >/dev/null || fail mirror; wait_for 60 '[ -f "$L/1" ]'
-  wait_for 60 '"$CDX" --json status | grep -q "\"ready\":true"'
+  local C2="$HOMEDIR/cloud2"; mkdir -p "$C2" "$CLOUD/k"; echo o > "$CLOUD/online"; start
   "$CDX" pause --for 0s 2>&1 | grep -q "such as" || fail "a pause of no time"
   "$CDX" pause d | grep -q "d is paused" || fail pause
   "$CDX" status | grep -q "paused until you resume" || fail "status: $("$CDX" status)"
   "$CDX" sync d 2>&1 | grep -q "cdx resume d" || fail "sync should say it is paused"
   # Everything waits.
-  echo new > "$MNT/new"; echo 2 > "$L/2"; echo k > "$CLOUD/k/f"; "$CDX" keep d:k >/dev/null
+  echo new > "$MNT/new"; echo k > "$CLOUD/k/f"; "$CDX" keep d:k >/dev/null
   "$CDX" ls d: >/dev/null; echo c > "$CLOUD/fromcloud"
   sleep 9
   [ ! -s "$CLOUD/new" ] || fail "UPLOADED DURING THE PAUSE"
-  [ ! -e "$CLOUD/m/2" ] || fail "synced a folder during the pause"
   [ "$(status_of k/f)" = online ] || fail "downloaded during the pause"
   "$CDX" logout d 2>&1 | grep -q "cdx resume d" || fail "signed out with changes waiting"
   # It lasts over a restart.
@@ -251,7 +243,7 @@ t_pause() {
   "$CDX" --json activity | grep -q '"paused":true,"pausedUntil":null' || fail "not in the activity: $("$CDX" --json activity)"
   "$CDX" resume >/dev/null || fail resume
   wait_for 20 '"$CDX" ls d: | grep -q fromcloud' || fail "a new online file is not seen after the pause"
-  wait_for 16 '[ "$(cat "$CLOUD/new")" = new ]'; wait_for 60 '[ -f "$CLOUD/m/2" ]'; wait_for 60 '[ "$(status_of k/f)" = local ]'
+  wait_for 16 '[ "$(cat "$CLOUD/new")" = new ]'; wait_for 60 '[ "$(status_of k/f)" = local ]'
   "$CDX" status | grep -q paused && fail "still paused"
   # A pause with an end ends by itself, and moves wait for it.
   export CDX_DEV_RATE=2000000; head -c 12000000 /dev/urandom > "$CLOUD/big"
@@ -329,7 +321,7 @@ run() {
   trap '"$CDX" down d >/dev/null 2>&1' EXIT
   "t_$1"
 }
-tests=${TESTS:-"free open_file write keep rename limit restart versions delete logout signin mirror copy migrate pause menu busy activity errors"}
+tests=${TESTS:-"free open_file write keep rename limit restart versions delete logout signin copy migrate pause menu busy activity errors"}
 case $tests in *versions*) command -v go >/dev/null && for v in 0.1.0 0.2.0; do (cd "$HERE/.." && CGO_ENABLED=0 go build -ldflags "-X main.version=$v" -o "$BASE/cdx-$v" .) || exit 1; done ;; esac
 for t in $tests; do ( run "$t" ) > "$BASE/$t.log" 2>&1 & eval "p_$t=$!"; done
 bad=0

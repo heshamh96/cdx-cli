@@ -21,14 +21,13 @@ func TestOlder(t *testing.T) {
 func TestUpdateKeepsUnknownFields(t *testing.T) {
 	t.Setenv("CDX_HOME", t.TempDir())
 	newer := `{"theme":"dark","accounts":[
-	 {"name":"a","native":"/x","cacheLimit":9007199254740993,"speed":5,"mirrors":[{"remote":"r","local":"l","filter":"*.tmp"},{"remote":"gone","local":"g","filter":"y"}]},
+	 {"name":"a","native":"/x","cacheLimit":9007199254740993,"speed":5},
 	 {"name":"b","speed":7}]}`
 	if err := os.WriteFile(stateFile(), []byte(newer), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	err := Update(func(s *State) error {
 		s.Accounts[0].Native = "" // cleared fields must stay cleared
-		s.Accounts[0].Mirrors = s.Accounts[0].Mirrors[:1]
 		s.Accounts = append(s.Accounts[:1], &Account{Name: "c"})
 		return nil
 	})
@@ -37,12 +36,12 @@ func TestUpdateKeepsUnknownFields(t *testing.T) {
 	}
 	b, _ := os.ReadFile(stateFile())
 	got := string(b)
-	for _, want := range []string{`"theme": "dark"`, `"speed": 5`, `"filter": "*.tmp"`, `9007199254740993`, `"name": "c"`} {
+	for _, want := range []string{`"theme": "dark"`, `"speed": 5`, `9007199254740993`, `"name": "c"`} {
 		if !strings.Contains(got, want) {
 			t.Errorf("lost %s in %s", want, got)
 		}
 	}
-	for _, not := range []string{`"native"`, `"speed": 7`, `"gone"`} {
+	for _, not := range []string{`"native"`, `"speed": 7`} {
 		if strings.Contains(got, not) {
 			t.Errorf("brought back %s in %s", not, got)
 		}

@@ -411,84 +411,6 @@ func newRoot() *cobra.Command {
 	cp.Flags().BoolVarP(&recursive, "recursive", "r", false, "copy a folder and everything in it")
 	cp.Flags().BoolVar(&overwrite, "overwrite", false, "replace different files that have the same name")
 
-	mirror := &cobra.Command{Use: "mirror", Short: "Two-way sync a cloud folder with an ordinary local folder"}
-	mirror.AddCommand(
-		&cobra.Command{Use: "add <account:path> <local-folder>", Short: "Start syncing into an empty local folder", Args: cobra.ExactArgs(2), RunE: func(_ *cobra.Command, args []string) error {
-			n, p, err := target(args[0])
-			if err != nil {
-				return err
-			}
-			l, err := filepath.Abs(args[1])
-			if err != nil {
-				return err
-			}
-			if err := os.MkdirAll(l, 0o755); err != nil {
-				return err
-			}
-			if es, err := os.ReadDir(l); err != nil || len(es) > 0 {
-				return errors.Join(err, fmt.Errorf("%s must be empty to start syncing", l))
-			}
-			err = state.Update(func(s *state.State) error {
-				for _, a := range s.Accounts {
-					if state.Under(l, a.Mountpoint) || state.Under(a.Mountpoint, l) {
-						return fmt.Errorf("%s overlaps the drive folder %s", l, a.Mountpoint)
-					}
-					for _, m := range a.Mirrors {
-						if state.Under(l, m.Local) || state.Under(m.Local, l) {
-							return fmt.Errorf("%s overlaps the synced folder %s", l, m.Local)
-						}
-					}
-				}
-				a, err := s.Get(n)
-				if err == nil {
-					a.Mirrors = append(a.Mirrors, state.Mirror{Remote: p, Local: l})
-				}
-				return err
-			})
-			if err != nil {
-				return err
-			}
-			_ = service.Call(n, "POST", "/sync", "", nil)
-			return say(map[string]bool{"ok": true}, "Syncing %s:%s with %s", n, p, l)
-		}},
-		&cobra.Command{Use: "rm <local-folder>", Short: "Stop syncing (files stay in both places)", Args: cobra.ExactArgs(1), RunE: func(_ *cobra.Command, args []string) error {
-			l, err := filepath.Abs(args[0])
-			if err != nil {
-				return err
-			}
-			err = state.Update(func(s *state.State) error {
-				for _, a := range s.Accounts {
-					for i, m := range a.Mirrors {
-						if m.Local == l {
-							a.Mirrors = append(a.Mirrors[:i], a.Mirrors[i+1:]...)
-							return nil
-						}
-					}
-				}
-				return fmt.Errorf("%s is not a synced folder", l)
-			})
-			if err != nil {
-				return err
-			}
-			return say(map[string]bool{"ok": true}, "Stopped syncing %s", l)
-		}},
-		&cobra.Command{Use: "ls", Short: "List synced folders", Args: cobra.NoArgs, RunE: func(*cobra.Command, []string) error {
-			as, err := pick(nil)
-			if err != nil {
-				return err
-			}
-			if asJSON {
-				return say(as, "")
-			}
-			for _, a := range as {
-				for _, m := range a.Mirrors {
-					fmt.Printf("%s:%s  <->  %s\n", a.Name, m.Remote, m.Local)
-				}
-			}
-			return nil
-		}},
-	)
-
 	limit := &cobra.Command{Use: "limit <account> <size|off>", Short: "Limit local space, e.g. 20G (kept files don't count as removable)", Args: cobra.ExactArgs(2), RunE: func(_ *cobra.Command, args []string) error {
 		var n fs.SizeSuffix
 		if args[1] != "off" {
@@ -621,6 +543,6 @@ a second, such as 2M or 500K, or off. Without flags it shows the limits.`, Args:
 		pathCmd("download", "Make a file or folder available offline", download("/download", "%s is being downloaded")),
 		pathCmd("keep", "Always keep a file or folder on this device", download("/keep", "%s will stay on this device")),
 		pathCmd("unkeep", "Stop always keeping a file or folder", simple("/unkeep", "%s may now be removed locally when space is needed")),
-		link, del, cp, migrateCmd(), menuCmd(), mirror, limit, parallel, speed, auto, open, serve)
+		link, del, cp, migrateCmd(), menuCmd(), limit, parallel, speed, auto, open, serve)
 	return root
 }

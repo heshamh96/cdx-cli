@@ -10,7 +10,7 @@ import (
 	"github.com/heshamh96/cdx-cli/internal/state"
 )
 
-// hurry serves what somebody waits for: opening a file or a folder. It has its
+// hurry serves what somebody waits for: opening a file or a folder, and saving. It has its
 // own connection, as a cloud that slows one down makes everything on it wait,
 // and checking a big drive after a start asks thousands of questions.
 type hurry struct {
@@ -18,6 +18,7 @@ type hurry struct {
 	own     fs.Fs // nil until connected
 	waiting int
 	last    time.Time // when the last one was served
+	fresh   time.Time // when own last forgot where folders are
 }
 
 type hurrying struct{}
@@ -54,6 +55,32 @@ func (h *hurry) begin(ctx context.Context) (_ context.Context, done func()) {
 		h.last = time.Now()
 		h.mu.Unlock()
 	})
+}
+
+// save is begin for a change made on this Mac. The connection remembers where
+// folders are and hears nothing of moves, so a save first makes it look again: a
+// file must never go to a folder that was moved or deleted.
+func (h *hurry) save(ctx context.Context) (context.Context, func()) {
+	ctx, done := h.begin(ctx)
+	h.forget(5 * time.Second)
+	time.AfterFunc(10*time.Second, done) // a big file must not hold up everything else
+	return ctx, done
+}
+
+// forget drops what the connection knows about folders, if it is older than age.
+func (h *hurry) forget(age time.Duration) {
+	h.mu.Lock()
+	own := h.own
+	old := own != nil && time.Since(h.fresh) >= age
+	if old {
+		h.fresh = time.Now()
+	}
+	h.mu.Unlock()
+	if old {
+		if flush := own.Features().DirCacheFlush; flush != nil {
+			flush()
+		}
+	}
 }
 
 // yield lets those who wait go first. They often come in a row, so it stays

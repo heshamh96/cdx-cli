@@ -5,7 +5,7 @@ sdk: org.freedesktop.Sdk
 command: cdx
 finish-args:
   - --share=network
-  # The drives and synced folders live in the user's home.
+  # The drives live in the user's home.
   - --filesystem=home
   # Mounting a drive and starting it at login both happen on the host.
   - --talk-name=org.freedesktop.Flatpak

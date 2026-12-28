@@ -16,12 +16,6 @@ import (
 	"time"
 )
 
-type Mirror struct {
-	Remote string `json:"remote"`
-	Local  string `json:"local"`
-	Ready  bool   `json:"ready"` // the first full sync has completed
-}
-
 type Account struct {
 	Name       string    `json:"name"`
 	Provider   string    `json:"provider"`
@@ -33,8 +27,7 @@ type Account struct {
 	PausedTo   time.Time `json:"pausedTo,omitzero"` // no syncing until then; Forever: until resumed
 	Kept       []string  `json:"kept"`
 	Fetch      []string  `json:"fetch,omitempty"` // to download once, until they are here
-	Mirrors    []Mirror  `json:"mirrors"`
-	Root       string    `json:"root,omitempty"` // development provider only
+	Root       string    `json:"root,omitempty"`  // development provider only
 }
 
 type State struct {

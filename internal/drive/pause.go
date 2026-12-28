@@ -15,8 +15,8 @@ import (
 )
 
 // hold stops what a drive does by itself: uploads, changes from online, kept
-// and synced folders, and moves. Files that are not on
-// this device cannot be opened meanwhile. Commands work.
+// files, and moves. Files that are not on this device cannot be opened
+// meanwhile. Commands work.
 type hold struct {
 	setting sync.Mutex // one change at a time
 	mu      sync.Mutex

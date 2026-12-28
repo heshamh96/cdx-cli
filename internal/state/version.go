@@ -49,7 +49,6 @@ func encode(old []byte, s *State) ([]byte, error) {
 	keep(was, now, State{})
 	now["accounts"] = match(was["accounts"], now["accounts"], func(was, now object) {
 		keep(was, now, Account{})
-		now["mirrors"] = match(was["mirrors"], now["mirrors"], func(was, now object) { keep(was, now, Mirror{}) }, "remote", "local")
 	}, "name")
 	return json.MarshalIndent(now, "", "  ")
 }

@@ -5,7 +5,7 @@ Google Drive and OneDrive as ordinary folders on Linux and macOS, from one comma
 - See every online file without downloading it. Files download when you open them.
 - **Free up space**: remove the local copy, keep the file online. This also works on files marked *always keep*, and removes the mark.
 - **Keep on this device**: chosen files and folders are always local.
-- **Synced folders**: two-way sync with a normal folder that works fully offline.
+- **Edit in place**: save a file in the drive, and the change uploads by itself.
 
 Prefer windows and buttons? [Cloud-Drive-X](https://github.com/heshamh96/Cloud-Drive-X) is the desktop app built on cdx.
 
@@ -28,7 +28,6 @@ cdx delete google:old.pdf   # delete here and online; asks first
 cdx limit google 20G        # least recently used files are freed above this
 cdx parallel 3              # how many files are downloaded at the same time
 cdx speed --down 2M --up 500K   # the most syncing may use, a second; off = no limit
-cdx mirror add onedrive:Docs ~/Docs-offline
 cdx copy google:report.pdf onedrive:Work      # between drives
 cdx copy -r google:Photos onedrive:Backup     # a whole folder
 cdx migrate -r google:Archive onedrive:       # very large folders, in the background
@@ -60,7 +59,7 @@ Every path can be `account:path` or a real path inside the drive folder. Add `--
 `cdx pause` stops syncing until `cdx resume`. `cdx pause --for 2h` ends by itself. Add an account name for only that drive.
 
 - Changes you make stay on this device and are sent after the pause, also after a restart.
-- Moves, synced folders and files to keep wait too, and continue where they were.
+- Moves and files to keep wait too, and continue where they were.
 - Nothing downloads during a pause. Running downloads stop, and continue where they were afterwards. Files that are online only do not open until you resume.
 - `cdx copy` does not use a paused drive.
 - On Linux, deleting and renaming still happens online at once.
@@ -87,8 +86,6 @@ A green circle with a check means a file, or everything in a folder, is on this 
 - Google Docs, Sheets and Slides are copied as Word, Excel and PowerPoint files.
 
 - `free` never removes a file that is open or not fully uploaded.
-- If a file changes on both sides of a synced folder, both versions are kept.
-- A sync that would delete more than half of a synced folder stops with an error.
 
 ## How it works
 

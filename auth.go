@@ -95,7 +95,7 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 	if _, err := st.Get(o.name); err == nil {
 		return nil, fmt.Errorf("account %q already exists; choose another --name", o.name)
 	}
-	a := &state.Account{Name: o.name, Provider: kind, Email: "me@example.com", CacheLimit: 10 << 30, Kept: []string{}, Mirrors: []state.Mirror{}, Root: o.root}
+	a := &state.Account{Name: o.name, Provider: kind, Email: "me@example.com", CacheLimit: 10 << 30, Kept: []string{}, Root: o.root}
 	if kind != "local" {
 		if o.id == "" {
 			o.id, o.secret = p.id, p.secret

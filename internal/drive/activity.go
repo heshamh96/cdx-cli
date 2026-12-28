@@ -123,7 +123,7 @@ func (d *Drive) Activity() *Activity {
 	a.Recent = append(a.Recent, d.track.recent...)
 	d.track.mu.Unlock()
 
-	// The mounted drive and synced folders go through rclone.
+	// The mounted drive goes through rclone.
 	here := strings.TrimSuffix(fs.ConfigString(d.fs), "/")
 	direction := func(dst string) string {
 		if dst != "" && strings.HasPrefix(dst, here) {

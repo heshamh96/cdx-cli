@@ -1185,7 +1185,7 @@ func (n *native) create(r *http.Request) (*item, error) {
 	}
 	defer n.working("new " + p)()
 	x := n.d.track.start(p, "up", r.ContentLength)
-	o, err := n.d.fs.Put(ctx, counted{r.Body, x}, source(r, p))
+	o, err := n.cloud(ctx).Put(ctx, counted{r.Body, x}, source(r, p))
 	x.end(err)
 	if err != nil {
 		return nil, err
@@ -1246,6 +1246,7 @@ func (n *native) modify(r *http.Request) (*modified, error) {
 			if err := operations.DirMove(ctx, n.d.fs, from, to); err != nil {
 				return nil, err
 			}
+			n.hurry.forget(0)
 			c := *k
 			c.Parent, c.Name = parent, name
 			n.idx.mu.Lock()
@@ -1278,7 +1279,7 @@ func (n *native) modify(r *http.Request) (*modified, error) {
 				return nil, err
 			}
 			x := n.d.track.start(p, "up", r.ContentLength)
-			c, err := n.d.fs.Put(ctx, counted{r.Body, x}, source(r, p))
+			c, err := n.cloud(ctx).Put(ctx, counted{r.Body, x}, source(r, p))
 			x.end(err)
 			if err != nil {
 				return nil, err
@@ -1328,6 +1329,7 @@ func (n *native) remove(ctx context.Context, k *node, recursive bool, base strin
 		} else {
 			err = n.d.fs.Rmdir(ctx, p)
 		}
+		n.hurry.forget(0)
 	} else {
 		var o fs.Object
 		var cur *node
@@ -1658,7 +1660,9 @@ func (d *Drive) Routes(mux *http.ServeMux, action func(name string, paths []stri
 			if r.ContentLength > 0 { // stop sending a file, but finish a small change
 				r = r.WithContext(w)
 			}
-			v, err := fn(r)
+			ctx, served := n.hurry.save(r.Context())
+			defer served()
+			v, err := fn(r.WithContext(ctx))
 			if err != nil && w.Err() != nil && d.Paused() {
 				return nil, errPaused
 			}
