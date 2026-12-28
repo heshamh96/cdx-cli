@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="console-application">
+  <id>net.meta_thinking.cdx</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>cdx</name>
+  <summary>Google Drive and OneDrive as folders, from the terminal</summary>
+  <description><p>See every online file without downloading it, free up space while keeping files online, and keep chosen folders on this device.</p></description>
+  <developer id="net.meta-thinking"><name>Meta Thinking</name></developer>
+  <url type="homepage">https://cdx.meta-thinking.net</url>
+  <url type="vcs-browser">https://github.com/heshamh96/cdx-cli</url>
+  <provides><binary>cdx</binary></provides>
+  <content_rating type="oars-1.1"/>
+</component>

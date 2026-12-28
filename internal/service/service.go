@@ -1,0 +1,356 @@
+// Package service starts cdx workers and talks to them over a private socket.
+package service
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/heshamh96/cdx-cli/internal/drive"
+	"github.com/heshamh96/cdx-cli/internal/state"
+)
+
+var ErrNotRunning = errors.New("drive is not running")
+
+func label(a *state.Account) string { return filepath.Base(a.Mountpoint) }
+
+// Serve runs one account in the foreground until it is told to stop.
+func Serve(name string) error {
+	st, err := state.Load()
+	if err != nil {
+		return err
+	}
+	a, err := st.Get(name)
+	if err != nil {
+		return err
+	}
+	if Running(name) {
+		return fmt.Errorf("%s is already running", name)
+	}
+	sock := state.Socket(name)
+	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
+		return err
+	}
+	_ = os.Remove(sock)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	d, err := drive.Open(ctx, a)
+	if err != nil {
+		return err
+	}
+	if err := d.Mount(a.Mountpoint, label(a)); err != nil {
+		return err
+	}
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		return errors.Join(err, d.Unmount())
+	}
+	_ = os.Chmod(sock, 0o600)
+	defer os.Remove(sock)
+	bookmark(a, true)
+	defer bookmark(a, false)
+
+	srv := &http.Server{Handler: handler(d, stop)}
+	go srv.Serve(l)
+	go d.Run(ctx)
+	gone := make(chan error, 1)
+	go func() { gone <- d.Wait() }()
+	select {
+	case <-ctx.Done():
+		err = d.Unmount()
+	case err = <-gone: // ejected from the file manager
+	}
+	_ = srv.Close()
+	return err
+}
+
+func handler(d *drive.Drive, stop func()) http.Handler {
+	mux := http.NewServeMux()
+	on := func(route string, fn func(r *http.Request, p string) (any, error)) {
+		mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
+			v, err := fn(r, r.URL.Query().Get("path"))
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				v = map[string]string{"error": err.Error()}
+			}
+			_ = json.NewEncoder(w).Encode(v)
+		})
+	}
+	ok := map[string]bool{"ok": true}
+	on("GET /status", func(*http.Request, string) (any, error) { return d.Status(), nil })
+	on("GET /ls", func(_ *http.Request, p string) (any, error) { return d.List(p) })
+	on("POST /free", func(_ *http.Request, p string) (any, error) { return d.Free(p) })
+	on("POST /keep", func(_ *http.Request, p string) (any, error) { return ok, d.Keep(p) })
+	on("POST /unkeep", func(_ *http.Request, p string) (any, error) { return ok, d.Unkeep(p) })
+	on("POST /sync", func(*http.Request, string) (any, error) { d.Kick(); return ok, nil })
+	on("POST /link", func(r *http.Request, p string) (any, error) {
+		u, err := d.Link(r.Context(), p)
+		return map[string]string{"url": u}, err
+	})
+	on("POST /stop", func(*http.Request, string) (any, error) {
+		time.AfterFunc(100*time.Millisecond, stop)
+		return ok, nil
+	})
+	return mux
+}
+
+// Call sends one request to a running worker and decodes its reply into out.
+func Call(name, method, route, p string, out any) error {
+	c := http.Client{Transport: &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", state.Socket(name))
+		},
+	}}
+	req, err := http.NewRequest(method, "http://cdx"+route+"?path="+url.QueryEscape(p), nil)
+	if err != nil {
+		return err
+	}
+	res, err := c.Do(req)
+	if err != nil {
+		var ne *net.OpError
+		if errors.As(err, &ne) && ne.Op == "dial" {
+			return fmt.Errorf("%s: %w (start it with: cdx up %s)", name, ErrNotRunning, name)
+		}
+		return err
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	if err != nil {
+		return err
+	}
+	if res.StatusCode != http.StatusOK {
+		var e struct{ Error string }
+		_ = json.Unmarshal(b, &e)
+		return errors.New(e.Error)
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(b, out)
+}
+
+func Running(name string) bool {
+	c, err := net.DialTimeout("unix", state.Socket(name), time.Second)
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return true
+}
+
+func flatpakID() string { return os.Getenv("FLATPAK_ID") }
+
+// serveCommand is how the host starts a worker. A Flatpak sandbox dies with
+// its main process, so there the worker gets a sandbox of its own.
+func serveCommand(name string) ([]string, error) {
+	if id := flatpakID(); id != "" {
+		return []string{"flatpak", "run", "--command=cdx", id, "serve", name}, nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	// Homebrew's stable path survives upgrades, unlike the versioned one.
+	for _, p := range []string{"/opt/homebrew/bin/cdx", "/usr/local/bin/cdx", "/home/linuxbrew/.linuxbrew/bin/cdx"} {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			if e, _ := filepath.EvalSymlinks(exe); e == r {
+				exe = p
+			}
+		}
+	}
+	return []string{exe, "serve", name}, nil
+}
+
+func host(args ...string) *exec.Cmd {
+	if flatpakID() != "" {
+		args = append([]string{"flatpak-spawn", "--host"}, args...)
+	}
+	return exec.Command(args[0], args[1:]...)
+}
+
+func Up(name string) error {
+	if Running(name) {
+		return nil
+	}
+	args, err := serveCommand(name)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(state.Home(), "run"), 0o700); err != nil {
+		return err
+	}
+	log, err := os.OpenFile(state.LogFile(name), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	c := host(args...)
+	c.Stdout, c.Stderr = log, log
+	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := c.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- c.Wait() }()
+	deadline := time.After(45 * time.Second)
+	for {
+		select {
+		case <-done:
+			return fmt.Errorf("%s could not start: %s", name, lastLine(state.LogFile(name)))
+		case <-deadline:
+			return fmt.Errorf("%s is taking too long to start; see %s", name, state.LogFile(name))
+		case <-time.After(150 * time.Millisecond):
+			if Running(name) {
+				return nil
+			}
+		}
+	}
+}
+
+func lastLine(p string) string {
+	b, _ := os.ReadFile(p)
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	return strings.TrimPrefix(lines[len(lines)-1], "Error: ")
+}
+
+func Down(name string) error {
+	if err := Call(name, "POST", "/stop", "", nil); err != nil {
+		if errors.Is(err, ErrNotRunning) {
+			return nil
+		}
+		return err
+	}
+	for i := 0; i < 450; i++ { // uploads get 30s to finish
+		if !Running(name) {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("%s is still finishing uploads", name)
+}
+
+func unit(name string) string { return "cdx-" + name }
+
+// Autostart registers the drive with systemd or launchd to start at login.
+func Autostart(name string, on bool) error {
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	args, err := serveCommand(name)
+	if err != nil {
+		return err
+	}
+	if runtime.GOOS == "darwin" {
+		p := filepath.Join(h, "Library", "LaunchAgents", "net.meta-thinking.cdx."+name+".plist")
+		if !on {
+			return ignoreMissing(os.Remove(p))
+		}
+		return write(p, launchAgent(name, args))
+	}
+	p := filepath.Join(h, ".config", "systemd", "user", unit(name)+".service")
+	if !on {
+		_ = host("systemctl", "--user", "disable", unit(name)).Run()
+		return ignoreMissing(os.Remove(p))
+	}
+	if err := write(p, systemdUnit(name, args)); err != nil {
+		return err
+	}
+	for _, a := range [][]string{{"daemon-reload"}, {"enable", unit(name)}} {
+		if out, err := host(append([]string{"systemctl", "--user"}, a...)...).CombinedOutput(); err != nil {
+			return fmt.Errorf("systemctl %s: %s", a[0], bytes.TrimSpace(out))
+		}
+	}
+	return nil
+}
+
+func systemdUnit(name string, args []string) string {
+	q := make([]string, len(args))
+	for i, a := range args {
+		q[i] = `"` + strings.ReplaceAll(a, `"`, `\"`) + `"`
+	}
+	// systemd needs an absolute or PATH-resolvable program, unquoted is fine.
+	return fmt.Sprintf(`[Unit]
+Description=cdx cloud drive (%s)
+After=graphical-session.target
+
+[Service]
+ExecStart=%s
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target
+`, name, strings.Join(q, " "))
+}
+
+func launchAgent(name string, args []string) string {
+	var b strings.Builder
+	esc := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	for _, a := range args {
+		fmt.Fprintf(&b, "    <string>%s</string>\n", esc.Replace(a))
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>net.meta-thinking.cdx.%s</string>
+  <key>ProgramArguments</key><array>
+%s  </array>
+  <key>RunAtLoad</key><true/>
+  <key>StandardErrorPath</key><string>%s</string>
+</dict></plist>
+`, name, b.String(), esc.Replace(state.LogFile(name)))
+}
+
+func write(p, s string) error {
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(p, []byte(s), 0o644)
+}
+
+func ignoreMissing(err error) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// bookmark shows the drive in the sidebar of GTK file managers.
+func bookmark(a *state.Account, on bool) {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	p := filepath.Join(h, ".config", "gtk-3.0", "bookmarks")
+	uri := (&url.URL{Scheme: "file", Path: a.Mountpoint}).String()
+	b, _ := os.ReadFile(p)
+	var lines []string
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if l != "" && l != uri && !strings.HasPrefix(l, uri+" ") {
+			lines = append(lines, l)
+		}
+	}
+	if on {
+		lines = append(lines, uri+" "+label(a))
+	}
+	_ = write(p, strings.Join(lines, "\n")+"\n")
+}

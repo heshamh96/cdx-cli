@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# End-to-end tests with real mounts. A local folder plays the cloud, so no
+# account is needed. Each scenario has its own home and runs in parallel.
+# Usage: test/e2e.sh path/to/cdx
+set -u
+CDX=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+export CDX CDX_DEV=1
+BASE=$(mktemp -d "${TMPDIR:-/tmp}/cdxe.XXXX"); BASE=$(cd "$BASE" && pwd -P)
+
+fail() { echo "FAIL: $*"; exit 1; }
+wait_for() { local i; for i in $(seq 1 "$1"); do eval "$2" && return 0; sleep 0.5; done; fail "timed out: $2"; }
+mounted() { mount | grep -qF " $1 "; }
+start() {
+  "$CDX" login local --name d --root "$CLOUD" --folder "$MNT" >/dev/null || fail login
+  "$CDX" up d >/dev/null || fail up
+  mounted "$MNT" || fail "not really mounted"
+}
+status_of() { "$CDX" ls "d:$1" | awk '{print $1}'; }
+
+t_free() {
+  head -c 3000000 /dev/urandom > "$CLOUD/a.bin"; start
+  [ "$(status_of a.bin)" = online ] || fail "should start online-only"
+  cmp "$MNT/a.bin" "$CLOUD/a.bin" || fail "wrong content"
+  wait_for 20 '[ "$(status_of a.bin)" = local ]'
+  "$CDX" free "$MNT/a.bin" || fail "free"
+  [ "$(status_of a.bin)" = online ] || fail "still local"
+  [ -z "$(find "$CDX_HOME/cache/vfs" -type f -size +0)" ] || fail "bytes left on disk"
+  [ -s "$CLOUD/a.bin" ] || fail "ONLINE COPY LOST"
+  cmp "$MNT/a.bin" "$CLOUD/a.bin" || fail "did not come back"
+}
+t_open_file() {
+  head -c 3000000 /dev/urandom > "$CLOUD/a.bin"; start
+  exec 5<"$MNT/a.bin"; head -c 10 <&5 >/dev/null
+  if [ "$(uname)" = Linux ]; then
+    "$CDX" free d:a.bin | grep -q "left alone" || fail "freed an open file"
+  else "$CDX" free d:a.bin >/dev/null; fi # NFS has no open files; reads just refetch
+  cat <&5 | wc -c | grep -q 2999990 || fail "open file broke"
+  exec 5<&-
+}
+t_write() {
+  start; echo hello > "$MNT/n.txt" || fail write; mkdir "$MNT/dir"; echo x > "$MNT/dir/x"
+  "$CDX" free d: >/dev/null || fail free
+  [ "$(cat "$MNT/n.txt")" = hello ] || fail "LOST A NEW FILE"
+  wait_for 40 '[ "$(cat "$CLOUD/n.txt" 2>/dev/null)" = hello ]'
+  mv "$MNT/n.txt" "$MNT/m.txt"; wait_for 20 '[ -f "$CLOUD/m.txt" ] && [ ! -f "$CLOUD/n.txt" ]'
+  rm -r "$MNT/dir"; wait_for 20 '[ ! -d "$CLOUD/dir" ]'
+}
+t_keep() {
+  mkdir "$CLOUD/k"; echo one > "$CLOUD/k/1"; echo two > "$CLOUD/k/2"; echo no > "$CLOUD/no"; start
+  "$CDX" keep d:k >/dev/null || fail keep
+  wait_for 20 '[ "$(status_of k | sort -u)" = local ]'
+  [ "$(status_of no)" = online ] || fail "downloaded too much"
+  "$CDX" free d:k/1 2>&1 | grep -q "kept on this device" || fail "freed a kept file"
+  "$CDX" free d:k >/dev/null || fail "free kept folder"
+  [ "$(status_of k | sort -u)" = online ] || fail "kept folder not freed"
+}
+t_limit() {
+  for i in 1 2 3; do head -c 2000000 /dev/urandom > "$CLOUD/$i"; done; start
+  "$CDX" keep d:1 >/dev/null; wait_for 20 '[ "$(status_of 1)" = local ]'
+  cat "$MNT/2" "$MNT/3" >/dev/null; sleep 6
+  "$CDX" limit d 3M >/dev/null || fail limit
+  wait_for 20 '[ "$(status_of 2)" = online ] && [ "$(status_of 3)" = online ]'
+  [ "$(status_of 1)" = local ] || fail "removed a kept file"
+}
+t_restart() {
+  echo v1 > "$CLOUD/f"; start; cat "$MNT/f" >/dev/null; echo pending > "$MNT/p"
+  "$CDX" down d >/dev/null || fail down
+  mounted "$MNT" && fail "still mounted"
+  [ "$(cat "$CLOUD/p")" = pending ] || fail "LOST A PENDING UPLOAD"
+  "$CDX" up d >/dev/null || fail "second up"
+  [ "$(cat "$MNT/f")" = v1 ] || fail content
+  "$CDX" logout d >/dev/null || fail logout
+  [ -f "$CLOUD/f" ] || fail "logout deleted online files"
+}
+t_mirror() {
+  mkdir "$CLOUD/m"; echo a > "$CLOUD/m/a"; start; L="$HOMEDIR/local"
+  "$CDX" mirror add d:m "$L" >/dev/null || fail add
+  wait_for 40 '[ -f "$L/a" ]'; wait_for 40 'grep -q "\"ready\": true" "$CDX_HOME/state.json"'
+  echo b > "$L/b"; "$CDX" sync d >/dev/null; wait_for 40 '[ -f "$CLOUD/m/b" ]'
+  sleep 1.1; echo cloud-edit > "$CLOUD/m/a"; echo local-edit-longer > "$L/a"; "$CDX" sync d >/dev/null
+  wait_for 40 '[ "$(cat "$L"/a* 2>/dev/null | sort | tr "\n" " ")" = "cloud-edit local-edit-longer " ]'
+  mv "$L" "$L.unplugged"; "$CDX" sync d >/dev/null; sleep 3
+  [ -f "$CLOUD/m/b" ] || fail "MISSING LOCAL FOLDER DELETED ONLINE FILES"
+}
+t_errors() {
+  "$CDX" status 2>&1 | grep -q "no accounts yet" || fail "empty status"
+  [ "$("$CDX" --json status)" = "[]" ] || fail "json empty"
+  "$CDX" login google 2>&1 | grep -q "client-id" || fail "missing key message"
+  mkdir -p "$MNT"; echo mine > "$MNT/mine"
+  "$CDX" login local --name d --root "$CLOUD" --folder "$MNT" >/dev/null
+  "$CDX" ls d: 2>&1 | grep -q "cdx up d" || fail "not-running hint"
+  "$CDX" up d 2>&1 | grep -q "not empty" || fail "mounted over user files"
+  [ "$(cat "$MNT/mine")" = mine ] || fail "user file hidden"
+}
+
+run() {
+  HOMEDIR="$BASE/$1"; CLOUD="$HOMEDIR/cloud"; MNT="$HOMEDIR/Drive Desktop"; export HOME="$HOMEDIR" CDX_HOME="$HOMEDIR/c"
+  mkdir -p "$CLOUD"
+  trap '"$CDX" down d >/dev/null 2>&1' EXIT
+  "t_$1"
+}
+tests=${TESTS:-"free open_file write keep limit restart mirror errors"}
+for t in $tests; do ( run "$t" ) > "$BASE/$t.log" 2>&1 & eval "p_$t=$!"; done
+bad=0
+for t in $tests; do
+  if eval "wait \$p_$t"; then echo "ok    $t"; else bad=1; echo "FAIL  $t"; sed 's/^/      /' "$BASE/$t.log"; tail -5 "$BASE/$t/c/run/d.log" 2>/dev/null | sed 's/^/      log: /'; fi
+done
+if mount | grep -qF "$BASE"; then echo "FAIL  leftover mounts"; exit 1; fi
+[ $bad = 0 ] && rm -rf "$BASE"
+exit $bad

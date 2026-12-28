@@ -1,0 +1,505 @@
+// Package drive runs one account: its mount, local cache and mirrors.
+package drive
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unsafe"
+
+	"github.com/rclone/rclone/cmd/mountlib"
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/vfs"
+	"github.com/rclone/rclone/vfs/vfscache"
+	"github.com/rclone/rclone/vfs/vfscommon"
+
+	"github.com/heshamh96/cdx-cli/internal/state"
+)
+
+const (
+	forever   = 100 * 365 * 24 * time.Hour
+	graceWait = 8 * time.Second // rclone holds a closed file open for 5s
+)
+
+type Drive struct {
+	Name    string
+	fs      fs.Fs
+	vfs     *vfs.VFS
+	cache   *vfscache.Cache
+	mnt     *mountlib.MountPoint
+	keepMu  sync.Mutex
+	kick    chan struct{}
+	mu      sync.Mutex
+	lastErr string
+	busy    string
+}
+
+type Entry struct {
+	Path    string    `json:"path"`
+	Dir     bool      `json:"dir"`
+	Size    int64     `json:"size"`
+	ModTime time.Time `json:"modTime"`
+	Status  string    `json:"status"` // online, partial, local, uploading, folder
+	Kept    bool      `json:"kept"`
+}
+
+type FreeResult struct {
+	Freed   int64    `json:"freed"`
+	Files   int      `json:"files"`
+	Skipped []string `json:"skipped"`
+}
+
+type Status struct {
+	Name       string `json:"name"`
+	Mountpoint string `json:"mountpoint"`
+	Used       int64  `json:"cloudUsed"`
+	Total      int64  `json:"cloudTotal"`
+	Local      int64  `json:"localUsed"`
+	Uploading  int    `json:"uploading"`
+	Activity   string `json:"activity"`
+	Error      string `json:"error"`
+}
+
+// meta mirrors the JSON rclone saves beside each cached file.
+type meta struct {
+	ModTime time.Time
+	ATime   time.Time
+	Size    int64
+	Rs      []struct{ Pos, Size int64 }
+	Dirty   bool
+}
+
+func (m *meta) present() (n int64) {
+	for _, r := range m.Rs {
+		n += r.Size
+	}
+	return n
+}
+
+// cacheOf reaches rclone's unexported cache, the only way to free a single
+// file. The rclone version is pinned and TestFree fails if this breaks.
+func cacheOf(v *vfs.VFS) (*vfscache.Cache, error) {
+	f := reflect.ValueOf(v).Elem().FieldByName("cache")
+	if !f.IsValid() || f.Type() != reflect.TypeOf((*vfscache.Cache)(nil)) {
+		return nil, errors.New("this rclone version has an unexpected cache layout")
+	}
+	c := *(**vfscache.Cache)(unsafe.Pointer(f.UnsafeAddr()))
+	if c == nil {
+		return nil, errors.New("local cache could not be started")
+	}
+	return c, nil
+}
+
+func vfsOptions() vfscommon.Options {
+	o := vfscommon.Opt
+	o.CacheMode = vfscommon.CacheModeFull
+	// cdx does its own eviction so that kept files are never removed.
+	o.CacheMaxAge = fs.Duration(forever)
+	o.CacheMaxSize = -1
+	o.DirCacheTime = fs.Duration(time.Hour)
+	o.PollInterval = fs.Duration(time.Minute)
+	return o
+}
+
+func Remote(a *state.Account) string {
+	if a.Provider == "local" {
+		return a.Root
+	}
+	return a.Name + ":"
+}
+
+func Open(ctx context.Context, a *state.Account) (*Drive, error) {
+	f, err := fs.NewFs(ctx, Remote(a))
+	if err != nil {
+		return nil, err
+	}
+	return &Drive{Name: a.Name, fs: f, kick: make(chan struct{}, 1)}, nil
+}
+
+func (d *Drive) attach(v *vfs.VFS) (err error) {
+	d.vfs = v
+	d.cache, err = cacheOf(v)
+	return err
+}
+
+func (d *Drive) Mount(mountpoint, label string) error {
+	if err := os.MkdirAll(mountpoint, 0o755); err != nil {
+		return fmt.Errorf("mount folder: %w", err)
+	}
+	ents, err := os.ReadDir(mountpoint)
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		if e.Name() != ".DS_Store" {
+			return fmt.Errorf("%s is not empty; move its files or choose another folder", mountpoint)
+		}
+	}
+	kind := "mount"
+	if runtime.GOOS == "darwin" {
+		kind = "nfsmount" // needs no kernel extension
+	}
+	_, fn := mountlib.ResolveMountMethod(kind)
+	if fn == nil {
+		return fmt.Errorf("mounting is not supported on %s", runtime.GOOS)
+	}
+	mo, vo := mountlib.Opt, vfsOptions()
+	mo.VolumeName, mo.DeviceName = label, "cdx-"+d.Name
+	d.mnt = mountlib.NewMountPoint(fn, mountpoint, d.fs, &mo, &vo)
+	if _, err := d.mnt.Mount(); err != nil {
+		return err
+	}
+	return d.attach(d.mnt.VFS)
+}
+
+// Wait blocks until the drive is unmounted, including from a file manager.
+func (d *Drive) Wait() error { return <-d.mnt.ErrChan }
+
+func (d *Drive) Unmount() error {
+	d.vfs.WaitForWriters(30 * time.Second)
+	return d.mnt.Unmount()
+}
+
+func (d *Drive) roots() (data, metaDir string) {
+	s := d.cache.Stats()
+	data, _ = s["path"].(string)
+	metaDir, _ = s["pathMeta"].(string)
+	return
+}
+
+func readMeta(p string) *meta {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	m := &meta{}
+	if json.Unmarshal(b, m) != nil {
+		return nil
+	}
+	return m
+}
+
+func (d *Drive) meta(p string) *meta {
+	_, root := d.roots()
+	return readMeta(filepath.Join(root, filepath.FromSlash(p)))
+}
+
+func (d *Drive) walkCache(dir string, fn func(p string, m *meta)) {
+	_, root := d.roots()
+	_ = filepath.WalkDir(filepath.Join(root, filepath.FromSlash(dir)), func(p string, e os.DirEntry, err error) error {
+		if err != nil || e.IsDir() {
+			return nil
+		}
+		if m := readMeta(p); m != nil {
+			rel, _ := filepath.Rel(root, p)
+			fn(filepath.ToSlash(rel), m)
+		}
+		return nil
+	})
+}
+
+func (d *Drive) fileStatus(p string, size int64) string {
+	m := d.meta(p)
+	switch {
+	case m == nil:
+		return "online"
+	case m.Dirty:
+		return "uploading"
+	case m.present() >= size && m.Size == size:
+		return "local"
+	case m.present() == 0:
+		return "online"
+	}
+	return "partial"
+}
+
+func (d *Drive) List(p string) ([]Entry, error) {
+	a, err := d.account()
+	if err != nil {
+		return nil, err
+	}
+	n, err := d.vfs.Stat(p)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	infos := []os.FileInfo{n}
+	base := path.Dir(p)
+	if n.IsDir() {
+		if infos, err = d.vfs.ReadDir(p); err != nil {
+			return nil, err
+		}
+		base = p
+	}
+	out := make([]Entry, 0, len(infos))
+	for _, i := range infos {
+		full := strings.TrimPrefix(path.Join(base, i.Name()), "./")
+		e := Entry{Path: full, Dir: i.IsDir(), ModTime: i.ModTime(), Status: "folder", Kept: a.IsKept(full)}
+		if !e.Dir {
+			e.Size = i.Size()
+			e.Status = d.fileStatus(full, e.Size)
+		}
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Dir != out[j].Dir {
+			return out[i].Dir
+		}
+		return strings.ToLower(out[i].Path) < strings.ToLower(out[j].Path)
+	})
+	return out, nil
+}
+
+func (d *Drive) account() (*state.Account, error) {
+	s, err := state.Load()
+	if err != nil {
+		return nil, err
+	}
+	return s.Get(d.Name)
+}
+
+// evict removes one local copy. rclone checks under its own lock that the file
+// is closed and fully uploaded, so this can never lose a change.
+func (d *Drive) evict(p string, until time.Time) (bool, int64) {
+	for {
+		if !d.cache.Exists(p) {
+			return true, 0
+		}
+		if ok, n := d.cache.Item(p).RemoveNotInUse(0, false); ok {
+			return true, n
+		}
+		if !time.Now().Before(until) {
+			return false, 0
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// Free removes local copies under p. The online files are not touched.
+func (d *Drive) Free(p string) (*FreeResult, error) {
+	if _, err := d.vfs.Stat(p); err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	d.keepMu.Lock()
+	defer d.keepMu.Unlock()
+	err := state.UpdateAccount(d.Name, func(a *state.Account) error {
+		left := []string{}
+		for _, k := range a.Kept {
+			if state.Under(k, p) {
+				continue
+			}
+			if state.Under(p, k) {
+				return fmt.Errorf("%s is inside %q, which is kept on this device; run cdx unkeep on that first", p, k)
+			}
+			left = append(left, k)
+		}
+		a.Kept = left
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	r := &FreeResult{Skipped: []string{}}
+	files := []string{}
+	d.walkCache(p, func(f string, _ *meta) { files = append(files, f) })
+	until := time.Now().Add(graceWait)
+	for _, f := range files {
+		if ok, n := d.evict(f, until); ok {
+			r.Freed += n
+			r.Files++
+		} else {
+			r.Skipped = append(r.Skipped, f)
+		}
+	}
+	return r, nil
+}
+
+func (d *Drive) Keep(p string) error {
+	if _, err := d.vfs.Stat(p); err != nil {
+		return fmt.Errorf("%s: %w", p, err)
+	}
+	err := state.UpdateAccount(d.Name, func(a *state.Account) error {
+		if a.IsKept(p) {
+			return nil
+		}
+		left := []string{p}
+		for _, k := range a.Kept {
+			if !state.Under(k, p) {
+				left = append(left, k)
+			}
+		}
+		a.Kept = left
+		return nil
+	})
+	d.Kick()
+	return err
+}
+
+func (d *Drive) Unkeep(p string) error {
+	return state.UpdateAccount(d.Name, func(a *state.Account) error {
+		for i, k := range a.Kept {
+			if k == p {
+				a.Kept = append(a.Kept[:i], a.Kept[i+1:]...)
+				return nil
+			}
+		}
+		return fmt.Errorf("%q was not marked to be kept", p)
+	})
+}
+
+func (d *Drive) Kick() {
+	select {
+	case d.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Drive) set(activity string, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.busy = activity
+	if err != nil {
+		d.lastErr = err.Error()
+	} else if activity == "" {
+		d.lastErr = ""
+	}
+}
+
+// download makes every file under p fully local, skipping current ones.
+func (d *Drive) download(ctx context.Context, p string) error {
+	n, err := d.vfs.Stat(p)
+	if err != nil {
+		return err
+	}
+	if n.IsDir() {
+		infos, err := d.vfs.ReadDir(p)
+		if err != nil {
+			return err
+		}
+		var errs []error
+		for _, i := range infos {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err := d.download(ctx, path.Join(p, i.Name())); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}
+	if m := d.meta(p); m != nil {
+		// Google Docs have no size online, so only their date can be compared.
+		e := n.DirEntry()
+		unsized := e != nil && e.Size() < 0
+		if m.Dirty || ((unsized || m.Size == n.Size()) && m.present() >= m.Size && m.ModTime.Equal(n.ModTime())) {
+			return nil
+		}
+	}
+	// It may have been freed or unkept while a large folder was downloading.
+	if a, err := d.account(); err != nil || !a.IsKept(p) {
+		return err
+	}
+	d.set("Downloading "+p, nil)
+	h, err := d.vfs.OpenFile(p, os.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(io.Discard, h)
+	return errors.Join(err, h.Close())
+}
+
+func (d *Drive) enforceLimit(a *state.Account) {
+	if a.CacheLimit <= 0 {
+		return
+	}
+	type item struct {
+		p string
+		m *meta
+	}
+	var items []item
+	var total int64
+	d.walkCache("", func(p string, m *meta) {
+		total += m.present()
+		if !m.Dirty && !a.IsKept(p) {
+			items = append(items, item{p, m})
+		}
+	})
+	sort.Slice(items, func(i, j int) bool { return items[i].m.ATime.Before(items[j].m.ATime) })
+	for _, i := range items {
+		if total <= a.CacheLimit {
+			return
+		}
+		if ok, n := d.evict(i.p, time.Time{}); ok {
+			total -= n
+		}
+	}
+}
+
+func (d *Drive) maintain(ctx context.Context) error {
+	d.keepMu.Lock()
+	defer d.keepMu.Unlock()
+	a, err := d.account()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, k := range a.Kept {
+		if err := d.download(ctx, k); err != nil {
+			errs = append(errs, fmt.Errorf("keeping %s: %w", k, err))
+		}
+	}
+	d.enforceLimit(a)
+	return errors.Join(errs...)
+}
+
+// Run keeps files, limits and mirrors up to date until ctx ends.
+func (d *Drive) Run(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		err := errors.Join(d.maintain(ctx), d.syncMirrors(ctx))
+		if err != nil {
+			fs.Errorf(nil, "cdx: %v", err)
+		}
+		d.set("", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		case <-d.kick:
+		}
+	}
+}
+
+func (d *Drive) Status() *Status {
+	s := &Status{Name: d.Name, Mountpoint: d.mnt.MountPoint}
+	s.Total, s.Used, _ = d.vfs.Statfs()
+	d.walkCache("", func(_ string, m *meta) {
+		s.Local += m.present()
+		if m.Dirty {
+			s.Uploading++
+		}
+	})
+	d.mu.Lock()
+	s.Activity, s.Error = d.busy, d.lastErr
+	d.mu.Unlock()
+	return s
+}
+
+func (d *Drive) Link(ctx context.Context, p string) (string, error) {
+	f := d.fs.Features().PublicLink
+	if f == nil {
+		return "", errors.New("this provider cannot create links")
+	}
+	return f(ctx, p, fs.DurationOff, false)
+}

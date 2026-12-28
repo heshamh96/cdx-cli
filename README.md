@@ -1,0 +1,50 @@
+# cdx
+
+Google Drive and OneDrive as ordinary folders on Linux and macOS, from one command line tool.
+
+- See every online file without downloading it. Files download when you open them.
+- **Free up space**: remove the local copy, keep the file online.
+- **Keep on this device**: chosen files and folders are always local.
+- **Synced folders**: two-way sync with a normal folder that works fully offline.
+
+Prefer windows and buttons? [Cloud-Drive-X](https://github.com/heshamh96/Cloud-Drive-X) is the desktop app built on cdx.
+
+> **Status: early development.** Sign-in with real accounts is still being tested. Keep a backup of important files.
+
+## Use
+
+```sh
+cdx login google            # or: cdx login onedrive
+cdx up                      # the drives appear in your home folder
+cdx status
+cdx ls google:Photos        # which files are on this device?
+cdx free google:Photos      # remove local copies, keep them online
+cdx keep google:Work        # always keep on this device
+cdx limit google 20G        # least recently used files are freed above this
+cdx mirror add onedrive:Docs ~/Docs-offline
+cdx autostart google on
+```
+
+Every path can be `account:path` or a real path inside the drive folder. Add `--json` to any command for scripts.
+
+## Safety
+
+- `free` never removes a file that is open or not fully uploaded.
+- If a file changes on both sides of a synced folder, both versions are kept.
+- A sync that would delete more than half of a synced folder stops with an error.
+
+## How it works
+
+cdx embeds [rclone](https://rclone.org) (MIT) for transfers, mounts and caching. Linux uses FUSE; macOS uses the built-in NFS client, so no kernel extension is needed. Each account runs in its own background process. Sign-in tokens are stored in `~/.config/cdx/accounts.conf`, readable only by you, and are sent only to Google or Microsoft.
+
+## Build and test
+
+```sh
+go build -o cdx .
+go test ./...
+test/e2e.sh ./cdx           # real mounts, no account needed
+```
+
+## License
+
+GPL-3.0. cdx is not affiliated with Google or Microsoft.

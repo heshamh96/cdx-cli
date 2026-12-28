@@ -1,0 +1,145 @@
+// Package state stores cdx settings shared by the CLI, the background
+// workers and the Cloud-Drive-X GUI. Sign-in tokens live separately in
+// accounts.conf, which rclone writes with owner-only permissions.
+package state
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+)
+
+type Mirror struct {
+	Remote string `json:"remote"`
+	Local  string `json:"local"`
+	Ready  bool   `json:"ready"` // the first full sync has completed
+}
+
+type Account struct {
+	Name       string   `json:"name"`
+	Provider   string   `json:"provider"`
+	Mountpoint string   `json:"mountpoint"`
+	CacheLimit int64    `json:"cacheLimit"` // bytes, 0 = unlimited
+	Autostart  bool     `json:"autostart"`
+	Kept       []string `json:"kept"`
+	Mirrors    []Mirror `json:"mirrors"`
+	Root       string   `json:"root,omitempty"` // development provider only
+}
+
+type State struct {
+	Accounts []*Account `json:"accounts"`
+}
+
+// Home does not follow XDG_CONFIG_HOME: inside Flatpak that is private to each
+// app, and the GUI and the CLI must see the same accounts.
+func Home() string {
+	if h := os.Getenv("CDX_HOME"); h != "" {
+		return h
+	}
+	h, _ := os.UserHomeDir()
+	return filepath.Join(h, ".config", "cdx")
+}
+
+func CacheDir() string {
+	if h := os.Getenv("CDX_HOME"); h != "" {
+		return filepath.Join(h, "cache")
+	}
+	h, _ := os.UserHomeDir()
+	return filepath.Join(h, ".cache", "cdx")
+}
+
+func ConfigFile() string         { return filepath.Join(Home(), "accounts.conf") }
+func Socket(name string) string  { return filepath.Join(Home(), "run", name+".sock") }
+func LogFile(name string) string { return filepath.Join(Home(), "run", name+".log") }
+func stateFile() string          { return filepath.Join(Home(), "state.json") }
+
+var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+func ValidName(n string) error {
+	if !nameRE.MatchString(n) {
+		return fmt.Errorf("account name %q must be 1-32 lowercase letters, digits, - or _", n)
+	}
+	return nil
+}
+
+func Load() (*State, error) {
+	s := &State{Accounts: []*Account{}}
+	b, err := os.ReadFile(stateFile())
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, s); err != nil {
+		return nil, fmt.Errorf("%s is damaged: %w", stateFile(), err)
+	}
+	return s, nil
+}
+
+func (s *State) Get(name string) (*Account, error) {
+	for _, a := range s.Accounts {
+		if a.Name == name {
+			return a, nil
+		}
+	}
+	return nil, fmt.Errorf("no account called %q (see: cdx accounts)", name)
+}
+
+// Update applies fn under a file lock and replaces the file atomically, since
+// several cdx processes can change settings at once.
+func Update(fn func(*State) error) error {
+	if err := os.MkdirAll(filepath.Join(Home(), "run"), 0o700); err != nil {
+		return err
+	}
+	l, err := os.OpenFile(filepath.Join(Home(), "run", "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	if err := syscall.Flock(int(l.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	s, err := Load()
+	if err != nil {
+		return err
+	}
+	if err := fn(s); err != nil {
+		return err
+	}
+	b, _ := json.MarshalIndent(s, "", "  ")
+	tmp := stateFile() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, stateFile())
+}
+
+func UpdateAccount(name string, fn func(*Account) error) error {
+	return Update(func(s *State) error {
+		a, err := s.Get(name)
+		if err != nil {
+			return err
+		}
+		return fn(a)
+	})
+}
+
+// Under reports whether p is dir or inside it. "" is the drive root.
+func Under(p, dir string) bool {
+	return dir == "" || p == dir || strings.HasPrefix(p, dir+"/")
+}
+
+func (a *Account) IsKept(p string) bool {
+	for _, k := range a.Kept {
+		if Under(p, k) {
+			return true
+		}
+	}
+	return false
+}

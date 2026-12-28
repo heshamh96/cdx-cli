@@ -1,0 +1,7 @@
+/cdx
+/dist/
+*.test
+.DS_Store
+.flatpak-builder/
+/build-dir/
+/packaging/flatpak/cdx

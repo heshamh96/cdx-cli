@@ -1,0 +1,22 @@
+app-id: net.meta_thinking.cdx
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+command: cdx
+finish-args:
+  - --share=network
+  # The drives and synced folders live in the user's home.
+  - --filesystem=home
+  # Mounting a drive and starting it at login both happen on the host.
+  - --talk-name=org.freedesktop.Flatpak
+modules:
+  - name: cdx
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 cdx /app/bin/cdx
+      - install -Dm755 fusermount3 /app/bin/fusermount3
+      - install -Dm644 net.meta_thinking.cdx.metainfo.xml -t /app/share/metainfo
+    sources:
+      - {type: file, path: cdx}
+      - {type: file, path: fusermount3}
+      - {type: file, path: net.meta_thinking.cdx.metainfo.xml}
