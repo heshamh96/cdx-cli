@@ -97,7 +97,7 @@ jobs:
           flatpak install --user -y --noninteractive by-hand net.meta_thinking.CloudDriveX 2>&1 | tee log
           if grep -i "end-of-life" log; then exit 1; fi
           flatpak run --command=cdx net.meta_thinking.CloudDriveX --version | grep -F "${{ inputs.version }}"
-          flatpak remote-ls --user --columns=application,arch "$(flatpak remotes --user --columns=name | grep -v flathub)" | grep CloudDriveX
+          flatpak remote-ls --user --columns=application,arch by-hand | grep CloudDriveX
       - uses: actions/upload-pages-artifact@v4
         with: {path: site}
   publish:
