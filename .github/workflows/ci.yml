@@ -18,3 +18,21 @@ jobs:
       - run: go build -o cdx .
       - run: go test -timeout 120s ./...
       - run: test/e2e.sh ./cdx
+  flatpak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: {go-version-file: go.mod}
+      - run: sudo apt-get update -qq && sudo apt-get install -yqq flatpak flatpak-builder fuse3
+      - run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+      - run: CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o packaging/flatpak/cdx .
+      - run: |
+          flatpak remote-add --user flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse --repo=repo build-dir packaging/flatpak/net.meta_thinking.cdx.yml
+          flatpak build-bundle repo cdx.flatpak net.meta_thinking.cdx --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
+      - run: test/flatpak.sh cdx.flatpak net.meta_thinking.cdx
