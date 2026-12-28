@@ -83,6 +83,8 @@ func progressLine(j *drive.Job) string {
 	switch j.State {
 	case "looking":
 		return "Looking through the files..."
+	case "held":
+		return amount + ". Syncing is paused"
 	case "waiting":
 		return amount + ". " + j.Message
 	case "moving":

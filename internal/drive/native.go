@@ -283,7 +283,7 @@ func (n *native) work(ctx context.Context, q *queue) {
 		case <-q.wake:
 			time.Sleep(time.Second) // changes come in bursts
 		}
-		for ctx.Err() == nil {
+		for n.d.resumed(ctx) {
 			var ids []string
 			n.mu.Lock()
 			for id := range q.ids {
@@ -818,6 +818,9 @@ func (n *native) maintain(ctx context.Context, a *state.Account) error {
 			ids, err = n.missing(ctx, k)
 		}
 		for err == nil && len(ids) > 0 {
+			if err = ctx.Err(); err != nil {
+				break
+			}
 			batch := ids[:min(len(ids), 20)]
 			ids = ids[len(batch):]
 			if a, err := n.d.account(); err != nil || !slices.Contains(a.Kept, p) {
@@ -1117,6 +1120,23 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
 	if err != nil {
 		return err
 	}
+	// A pause stops files that are downloaded to be kept. Any other is wanted now.
+	n.mu.Lock()
+	_, asked := n.asked[k.ID]
+	n.mu.Unlock()
+	if asked {
+		w, done, ok := n.d.unpaused(ctx)
+		if !ok {
+			return errPaused
+		}
+		defer done()
+		ctx = w
+		defer func() {
+			if err != nil && n.d.Paused() {
+				err = errPaused
+			}
+		}()
+	}
 	o, k, err := n.stat(ctx, k)
 	if err != nil {
 		return err
@@ -1152,6 +1172,9 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
 		fs.Errorf(nil, "cdx: sending %s: %v", o.Remote(), err)
 		panic(http.ErrAbortHandler)
 	}
+	n.mu.Lock()
+	delete(n.asked, k.ID)
+	n.mu.Unlock()
 	return nil
 }
 
@@ -1283,9 +1306,27 @@ func (d *Drive) Routes(mux *http.ServeMux, action func(name string, paths []stri
 	})
 	on("GET /fp/children", func(r *http.Request) (any, error) { return n.children(r) })
 	on("GET /fp/changes", func(r *http.Request) (any, error) { return n.changes(r.URL.Query().Get("since")) })
-	on("POST /fp/create", func(r *http.Request) (any, error) { return n.create(r) })
-	on("POST /fp/modify", func(r *http.Request) (any, error) { return n.modify(r) })
-	on("POST /fp/delete", func(r *http.Request) (any, error) {
+	// Changes made in Finder wait during a pause, and macOS keeps them until then.
+	change := func(route string, fn func(r *http.Request) (any, error)) {
+		on(route, func(r *http.Request) (any, error) {
+			w, done, ok := d.unpaused(r.Context())
+			if !ok {
+				return nil, errPaused
+			}
+			defer done()
+			if r.ContentLength > 0 { // stop sending a file, but finish a small change
+				r = r.WithContext(w)
+			}
+			v, err := fn(r)
+			if err != nil && w.Err() != nil && d.Paused() {
+				return nil, errPaused
+			}
+			return v, err
+		})
+	}
+	change("POST /fp/create", func(r *http.Request) (any, error) { return n.create(r) })
+	change("POST /fp/modify", func(r *http.Request) (any, error) { return n.modify(r) })
+	change("POST /fp/delete", func(r *http.Request) (any, error) {
 		q := r.URL.Query()
 		k, err := n.need(q.Get("id"))
 		if err != nil {

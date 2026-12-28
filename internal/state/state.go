@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"time"
 )
 
 type Mirror struct {
@@ -21,16 +22,17 @@ type Mirror struct {
 }
 
 type Account struct {
-	Name       string   `json:"name"`
-	Provider   string   `json:"provider"`
-	Email      string   `json:"email"`
-	Mountpoint string   `json:"mountpoint"`
-	Native     string   `json:"native,omitempty"` // where Finder's Locations keeps it; Mountpoint links there
-	CacheLimit int64    `json:"cacheLimit"`       // bytes, 0 = unlimited
-	Autostart  bool     `json:"autostart"`
-	Kept       []string `json:"kept"`
-	Mirrors    []Mirror `json:"mirrors"`
-	Root       string   `json:"root,omitempty"` // development provider only
+	Name       string    `json:"name"`
+	Provider   string    `json:"provider"`
+	Email      string    `json:"email"`
+	Mountpoint string    `json:"mountpoint"`
+	Native     string    `json:"native,omitempty"` // where Finder's Locations keeps it; Mountpoint links there
+	CacheLimit int64     `json:"cacheLimit"`       // bytes, 0 = unlimited
+	Autostart  bool      `json:"autostart"`
+	PausedTo   time.Time `json:"pausedTo,omitzero"` // no syncing until then; Forever: until resumed
+	Kept       []string  `json:"kept"`
+	Mirrors    []Mirror  `json:"mirrors"`
+	Root       string    `json:"root,omitempty"` // development provider only
 }
 
 type State struct {
@@ -139,6 +141,19 @@ func UpdateAccount(name string, fn func(*Account) error) error {
 // Under reports whether p is dir or inside it. "" is the drive root.
 func Under(p, dir string) bool {
 	return dir == "" || p == dir || strings.HasPrefix(p, dir+"/")
+}
+
+// Forever is a pause that ends only when the user resumes.
+var Forever = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func (a *Account) IsPaused() bool { return time.Now().Round(0).Before(a.PausedTo) }
+
+// PauseEnds is nil without a pause, or for one without an end.
+func (a *Account) PauseEnds() *time.Time {
+	if !a.IsPaused() || a.PausedTo.Equal(Forever) {
+		return nil
+	}
+	return &a.PausedTo
 }
 
 func (a *Account) IsKept(p string) bool {

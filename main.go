@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
@@ -144,6 +145,7 @@ func pathCmd(use, short string, fn func(name, p string) error) *cobra.Command {
 
 type accountView struct {
 	*state.Account
+	pauseView
 	Running bool          `json:"running"`
 	Live    *drive.Status `json:"live"`
 }
@@ -155,7 +157,7 @@ func views(args []string) ([]accountView, error) {
 	}
 	out := []accountView{}
 	for _, a := range as {
-		v := accountView{Account: a, Running: service.Running(a.Name)}
+		v := accountView{Account: a, pauseView: pauseOf(a), Running: service.Running(a.Name)}
 		if v.Running {
 			v.Live = &drive.Status{}
 			if err := service.Call(a.Name, "GET", "/status", "", v.Live); err != nil {
@@ -207,6 +209,9 @@ func newRoot() *cobra.Command {
 				return err
 			}
 			if s.Uploading > 0 {
+				if a, err := pick(args); err == nil && a[0].IsPaused() {
+					return fmt.Errorf("%d changes are not online yet, because syncing is paused; first run: cdx resume %s", s.Uploading, n)
+				}
 				return fmt.Errorf("%d changes are not online yet; try again when they are", s.Uploading)
 			}
 		}
@@ -282,6 +287,9 @@ func newRoot() *cobra.Command {
 					r[2] = fmt.Sprintf("uploading %d", v.Live.Moving)
 				} else if v.Live.Uploading > 0 {
 					r[2] = "syncing" // also small changes, such as dates
+				}
+				if v.Paused {
+					r[2] = v.pauseView.String()
 				}
 			}
 			rows = append(rows, r)
@@ -515,7 +523,9 @@ func newRoot() *cobra.Command {
 	root.AddCommand(li, logout, status, activityCmd(), ls, free,
 		up,
 		each("down", "Stop drives", "%s is stopped", service.Down),
-		each("sync", "Check for work now", "%s is checking", func(n string) error { return service.Call(n, "POST", "/sync", "", nil) }),
+		each("sync", "Check for work now", "%s is checking", syncNow),
+		pauseCmd(),
+		each("resume", "Go on syncing after a pause", "%s is syncing", func(n string) error { return setPause(n, time.Time{}) }),
 		pathCmd("keep", "Always keep a file or folder on this device", simple("/keep", "%s will stay on this device")),
 		pathCmd("unkeep", "Stop always keeping a file or folder", simple("/unkeep", "%s may now be removed locally when space is needed")),
 		link, del, cp, migrateCmd(), menuCmd(), mirror, limit, auto, open, serve)

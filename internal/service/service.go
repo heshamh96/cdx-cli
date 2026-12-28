@@ -130,6 +130,7 @@ func handler(d *drive.Drive, stop func()) http.Handler {
 	on("POST /keep", func(_ *http.Request, p string) (any, error) { return ok, d.Keep(p) })
 	on("POST /unkeep", func(_ *http.Request, p string) (any, error) { return ok, d.Unkeep(p) })
 	on("POST /sync", func(*http.Request, string) (any, error) { d.Kick(); return ok, nil })
+	on("POST /pause", func(*http.Request, string) (any, error) { return ok, d.CheckPause() })
 	on("POST /refresh", func(r *http.Request, p string) (any, error) { d.Refresh(r.Context(), p); return ok, nil })
 	on("GET /activity", func(*http.Request, string) (any, error) { return d.Activity(), nil })
 	on("GET /migrate", func(*http.Request, string) (any, error) { return d.Moves(), nil })

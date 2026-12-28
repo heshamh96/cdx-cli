@@ -43,6 +43,7 @@ type Drive struct {
 	meter   meter
 	metered bool
 	moves   movers
+	hold    hold
 	other   func(account, path string) // refreshes a drive that a move changed
 	Name    string
 	fs      fs.Fs
@@ -142,6 +143,7 @@ func Open(ctx context.Context, a *state.Account) (*Drive, error) {
 	}
 	d := &Drive{Name: a.Name, fs: f, kick: make(chan struct{}, 1), missing: map[string]time.Time{}}
 	d.metered = d.meter.watch(f)
+	d.setHold(a.IsPaused())
 	d.followRenames()
 	return d, nil
 }
@@ -676,7 +678,7 @@ func (d *Drive) download(ctx context.Context, p string) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(io.Discard, h)
+	_, err = io.Copy(io.Discard, until{ctx, h})
 	return errors.Join(err, h.Close())
 }
 
@@ -753,10 +755,17 @@ func (d *Drive) Run(ctx context.Context) {
 	if d.native != nil {
 		go d.native.watch(ctx)
 	}
+	go d.watchPause(ctx)
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
-		err := errors.Join(d.maintain(ctx), d.syncMirrors(ctx))
+		var err error
+		if w, done, ok := d.unpaused(ctx); ok {
+			err = errors.Join(d.maintain(w), d.syncMirrors(w))
+			if done(); d.Paused() {
+				err = nil // cut off by the pause
+			}
+		}
 		if err != nil {
 			fs.Errorf(nil, "cdx: %v", err)
 		}

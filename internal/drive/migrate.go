@@ -221,6 +221,13 @@ func (d *Drive) startMoves(ctx context.Context) {
 
 // launch needs moves.mu.
 func (d *Drive) launch(m *move) {
+	if d.Paused() {
+		m.mu.Lock()
+		m.State, m.Message = "moving", ""
+		m.mu.Unlock()
+		m.save()
+		return // CheckPause starts it
+	}
 	ctx, cancel := context.WithCancel(d.moves.ctx)
 	m.mu.Lock()
 	m.cancel, m.ended = cancel, make(chan struct{})
@@ -347,7 +354,11 @@ func (d *Drive) Moves() []Job {
 	}
 	d.moves.mu.Unlock()
 	for _, m := range ms {
-		out = append(out, m.view())
+		j := m.view()
+		if d.Paused() && j.State != "paused" && j.State != "done" {
+			j.State, j.Message, j.Speed = "held", "", 0
+		}
+		out = append(out, j)
 	}
 	slices.SortFunc(out, func(a, b Job) int { return a.Started.Compare(b.Started) })
 	return out

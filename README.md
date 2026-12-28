@@ -50,6 +50,15 @@ Every path can be `account:path` or a real path inside the drive folder. Add `--
 - The originals stay. With `--delete-source`, each one goes to the trash of its drive after its copy was checked. Google Docs always stay, because the copy is an Office file.
 - Google Drive takes at most 750 GB of uploads a day. A larger move waits and continues by itself.
 
+## Pausing
+
+`cdx pause` stops syncing until `cdx resume`. `cdx pause --for 2h` ends by itself. Add an account name for only that drive.
+
+- Changes you make stay on this device and are sent after the pause, also after a restart.
+- Moves, synced folders and files to keep wait too, and continue where they were.
+- Files that are online only still open, and commands such as `cdx copy` still work.
+- On Linux, deleting and renaming still happens online at once.
+
 ## Right-click menu
 
 Signing in adds cdx actions to your file manager: free up space, keep on this device, copy sharing link, copy to another drive, and delete from this device and the cloud. Turn them off with `cdx menu off`.

@@ -1,6 +1,8 @@
 package drive
 
 import (
+	"context"
+	"errors"
 	"io"
 	"slices"
 	"strings"
@@ -58,6 +60,9 @@ func (x *tracked) end(err error) {
 	x.t.mu.Lock()
 	defer x.t.mu.Unlock()
 	x.t.live = slices.DeleteFunc(x.t.live, func(y *tracked) bool { return y == x })
+	if errors.Is(err, context.Canceled) {
+		return // it is sent again later
+	}
 	x.Ended = time.Now()
 	if err != nil {
 		x.Error = err.Error()
@@ -134,7 +139,7 @@ func (d *Drive) Activity() *Activity {
 	}
 	a.Transfers = append(a.Transfers, moved...)
 	for _, s := range stats.Transferred() {
-		if s.Checked || s.What != "transferring" {
+		if s.Checked || s.What != "transferring" || errors.Is(s.Error, context.Canceled) {
 			continue
 		}
 		t := Transfer{Path: s.Name, Direction: direction(s.DstFs), Size: s.Size, Done: s.Bytes, Ended: s.CompletedAt}
