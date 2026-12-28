@@ -121,6 +121,9 @@ func (d *Drive) Activity() *Activity {
 	}
 	slices.SortStableFunc(a.Recent, func(x, y Transfer) int { return y.Ended.Compare(x.Ended) })
 	seen := map[string]bool{}
+	for _, t := range a.Transfers {
+		seen[t.Direction+t.Path] = true // being tried again, so how it ended before no longer matters
+	}
 	a.Recent = slices.DeleteFunc(a.Recent, func(t Transfer) bool {
 		k := t.Direction + t.Path
 		if seen[k] {
