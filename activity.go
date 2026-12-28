@@ -25,6 +25,9 @@ type activityView struct {
 
 func activities(args []string) ([]activityView, error) {
 	as, err := pick(args)
+	if err == errNoAccounts && asJSON {
+		return []activityView{}, nil // the app shows its own welcome
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -47,8 +50,12 @@ func describe(vs []activityView) string {
 			fmt.Fprintf(&b, "%s: stopped\n", v.Name)
 			continue
 		}
+		offline := ""
+		if v.Offline {
+			offline = "no internet; changes are sent when it is back"
+		}
 		if len(v.Transfers) == 0 {
-			fmt.Fprintf(&b, "%s: %s\n", v.Name, cmp.Or(v.pauseView.String(), "nothing on the way"))
+			fmt.Fprintf(&b, "%s: %s\n", v.Name, cmp.Or(v.pauseView.String(), offline, "nothing on the way"))
 		} else if v.Paused {
 			fmt.Fprintf(&b, "%s: %s\n", v.Name, v.pauseView)
 		}

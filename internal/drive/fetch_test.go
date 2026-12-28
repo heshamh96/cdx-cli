@@ -269,7 +269,7 @@ func TestPausedTransport(t *testing.T) {
 	direct := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
 	}}
-	c := &http.Client{Transport: metered{direct, &meter{}, on.Load}}
+	c := &http.Client{Transport: metered{direct, &meter{}, on.Load, &Drive{}}}
 	const google, onedrive = "http://www.googleapis.com", "http://graph.microsoft.com"
 	for _, u := range []string{google + "/files/1?alt=media", onedrive + "/v1.0/items/1/content", google + "/files/1/export?mimeType=x"} {
 		on.Store(false)

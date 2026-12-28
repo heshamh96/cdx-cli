@@ -1,6 +1,7 @@
 package drive
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"reflect"
@@ -56,11 +57,12 @@ type upload struct {
 }
 
 // watch counts the uploads of f. Without it, progress is as rclone reports it.
-// It also refuses to download files while paused, whoever reads them.
-func (m *meter) watch(f fs.Fs, paused func() bool) bool {
+// It also refuses to download files while paused, whoever reads them, and knows
+// when the internet is gone.
+func (d *Drive) watch(f fs.Fs) bool {
 	cs := clients(f)
 	for _, c := range cs {
-		c.Transport = metered{c.Transport, m, paused}
+		c.Transport = metered{c.Transport, &d.meter, d.Paused, d}
 	}
 	return len(cs) > 0
 }
@@ -69,6 +71,7 @@ type metered struct {
 	http.RoundTripper
 	m      *meter
 	paused func() bool
+	d      *Drive
 }
 
 // isDownload recognizes requests for a file's contents.
@@ -106,6 +109,29 @@ func block(h string) (from, size int64, ok bool) {
 }
 
 func (t metered) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !t.d.link.offline() {
+		res, err := t.send(req)
+		if err == nil {
+			if l := t.d.lists; l != nil {
+				l.keep(req, res)
+			}
+			return res, nil
+		}
+		if req.Context().Err() != nil || errors.Is(err, errPaused) || !t.d.link.lost(req.Context()) {
+			return res, err
+		}
+	} else if req.Body != nil {
+		_ = req.Body.Close()
+	}
+	if l := t.d.lists; l != nil {
+		if res := l.recall(req); res != nil {
+			return res, nil
+		}
+	}
+	return nil, fserrors.NoRetryError(errOffline)
+}
+
+func (t metered) send(req *http.Request) (*http.Response, error) {
 	from, size, ok := block(req.Header.Get("Content-Range"))
 	base := t.RoundTripper
 	if base == nil {

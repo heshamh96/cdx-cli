@@ -47,6 +47,8 @@ type Drive struct {
 	metered bool
 	moves   movers
 	hold    hold
+	link    *link
+	lists   *listings                  // only of a mounted drive
 	other   func(account, path string) // refreshes a drive that a move changed
 	Name    string
 	fs      fs.Fs
@@ -93,6 +95,7 @@ type Status struct {
 	Moving     int    `json:"moving"`    // files being sent right now
 	Activity   string `json:"activity"`
 	Error      string `json:"error"`
+	Offline    bool   `json:"offline"`
 	Version    string `json:"version"` // of the program that runs the drive
 }
 
@@ -150,7 +153,11 @@ func Open(ctx context.Context, a *state.Account) (*Drive, error) {
 		return nil, err
 	}
 	d := &Drive{Name: a.Name, fs: f, kick: make(chan struct{}, 1), missing: map[string]time.Time{}}
-	d.metered = d.meter.watch(f, d.Paused)
+	rememberRoot(ctx, a.Name, f)
+	d.link = newLink(a.Provider)
+	d.metered = d.watch(f)
+	d.waitToNotify()
+	d.link.lost(ctx) // does it start without the internet?
 	d.setHold(a.IsPaused())
 	d.followRenames()
 	return d, nil
@@ -282,6 +289,9 @@ func (d *Drive) Mount(mountpoint, label string) error {
 	if fn == nil {
 		return fmt.Errorf("mounting is not supported on %s", runtime.GOOS)
 	}
+	if d.lists, err = openListings(d.Name, d.fs); err != nil {
+		fs.Errorf(nil, "cdx: folders are not shown without the internet: %v", err)
+	}
 	mo, vo := mountlib.Opt, vfsOptions()
 	mo.VolumeName, mo.DeviceName = label, "cdx-"+d.Name
 	if runtime.GOOS == "darwin" {
@@ -307,7 +317,9 @@ func (d *Drive) Unmount() error {
 	if d.native != nil {
 		return d.native.close()
 	}
-	d.vfs.WaitForWriters(30 * time.Second)
+	if !d.Offline() { // what waits is sent after the next start
+		d.vfs.WaitForWriters(30 * time.Second)
+	}
 	err := d.mnt.Unmount()
 	if err != nil && runtime.GOOS == "linux" {
 		err = letGo(d.mnt.MountPoint) // open in a file manager or terminal
@@ -1046,15 +1058,16 @@ func (d *Drive) Run(ctx context.Context) {
 		go d.native.watch(ctx)
 	}
 	go d.watchPause(ctx)
+	go d.followLink(ctx)
 	go Throttle(ctx, d.moving)
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
 		var err error
-		if w, done, ok := d.unpaused(ctx); ok {
+		if w, done, ok := d.unpaused(ctx); ok && !d.Offline() {
 			err = d.tend(w)
-			if done(); d.Paused() {
-				err = nil // cut off by the pause
+			if done(); d.Paused() || d.Offline() {
+				err = nil // cut off, and goes on later
 			}
 		}
 		if err != nil {
@@ -1088,7 +1101,7 @@ func diskFree() int64 {
 }
 
 func (d *Drive) Status() *Status {
-	s := &Status{Name: d.Name, Version: state.Version, DiskFree: diskFree()}
+	s := &Status{Name: d.Name, Version: state.Version, Offline: d.Offline(), DiskFree: diskFree()}
 	if d.native != nil {
 		d.native.fill(context.Background(), s)
 	} else {

@@ -254,7 +254,7 @@ func (n *native) close() error {
 		n.mu.Lock()
 		left := len(n.busy)
 		n.mu.Unlock()
-		if left == 0 {
+		if left == 0 || n.d.Offline() {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -288,7 +288,8 @@ func (n *native) push(q *queue, ids ...string) {
 // watch lists folders again when something changed online.
 func (n *native) watch(ctx context.Context) {
 	go n.badges(ctx)
-	go n.hurry.connect(ctx, n.d.Name)
+	go n.hurry.connect(ctx, n.d)
+	go n.nudge(ctx)
 	n.signal()
 	if err := n.askHere(); err != nil {
 		fs.Errorf(nil, "cdx: %v", err)
@@ -337,7 +338,7 @@ func (n *native) work(ctx context.Context, q *queue) {
 		case <-q.wake:
 			time.Sleep(time.Second) // changes come in bursts
 		}
-		for n.d.resumed(ctx) {
+		for n.d.resumed(ctx) && n.d.link.online(ctx) {
 			var ids []string
 			n.mu.Lock()
 			for id := range q.ids {
@@ -352,13 +353,19 @@ func (n *native) work(ctx context.Context, q *queue) {
 			if len(ids) == 0 {
 				break
 			}
-			n.relist(ctx, ids)
+			for _, id := range n.relist(ctx, ids) {
+				n.mu.Lock()
+				q.ids[id] = true
+				n.mu.Unlock()
+			}
 		}
 	}
 }
 
-// relist lists folders online and tells macOS what is new.
-func (n *native) relist(ctx context.Context, ids []string) {
+// relist lists folders online and tells macOS what is new. It returns those
+// that the internet was gone for.
+func (n *native) relist(ctx context.Context, ids []string) (left []string) {
+	var mu sync.Mutex
 	var g sync.WaitGroup
 	var news atomic.Bool
 	slot := make(chan struct{}, 4)
@@ -368,7 +375,11 @@ func (n *native) relist(ctx context.Context, ids []string) {
 			defer func() { <-slot }()
 			n.hurry.yield(ctx)
 			c, err := n.refresh(ctx, id)
-			if err != nil && ctx.Err() == nil && !gone(err) {
+			if err != nil && n.d.Offline() {
+				mu.Lock()
+				left = append(left, id)
+				mu.Unlock()
+			} else if err != nil && ctx.Err() == nil && !gone(err) {
 				fs.Errorf(nil, "cdx: refresh: %v", err)
 			}
 			if c {
@@ -380,6 +391,37 @@ func (n *native) relist(ctx context.Context, ids []string) {
 	if news.Load() {
 		n.signal()
 		n.d.Kick() // kept folders may have new files
+	}
+	return left
+}
+
+// nudge has macOS try again when it holds changes that nothing is sent of.
+// It waits longer each time, as some changes can never be sent.
+func (n *native) nudge(ctx context.Context) {
+	const often = 30 * time.Second
+	wait, since := often, time.Now()
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		n.mu.Lock()
+		stuck := n.pending > 0 && len(n.busy) == 0
+		n.mu.Unlock()
+		if !stuck || n.d.Paused() || n.d.Offline() {
+			since = time.Now()
+			if !stuck {
+				wait = often
+			}
+			continue
+		}
+		if time.Since(since) >= wait {
+			n.signal()
+			since, wait = time.Now(), min(2*wait, 15*time.Minute)
+		}
 	}
 }
 
@@ -1622,6 +1664,8 @@ func (d *Drive) Routes(mux *http.ServeMux, action func(name string, paths []stri
 			p = &problem{Msg: err.Error()}
 			if gone(err) {
 				p.Code = "missing"
+			} else if unreachable(err) {
+				p.Code = "offline"
 			}
 			fs.Errorf(nil, "cdx: %v", err)
 		}

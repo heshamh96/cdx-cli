@@ -34,6 +34,7 @@ type Activity struct {
 	Waiting   int        `json:"waiting"` // changes not started yet
 	Moves     []Job      `json:"moves"`   // between drives, into this one
 	Error     string     `json:"error"`
+	Offline   bool       `json:"offline"`
 }
 
 const recentMax = 10
@@ -70,7 +71,7 @@ func (x *tracked) end(err error) {
 	x.t.mu.Lock()
 	defer x.t.mu.Unlock()
 	x.t.live = slices.DeleteFunc(x.t.live, func(y *tracked) bool { return y == x })
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, errOffline) {
 		return // it is sent again later
 	}
 	x.Ended = time.Now()
@@ -110,7 +111,7 @@ func (c counted) Read(b []byte) (int, error) {
 }
 
 func (d *Drive) Activity() *Activity {
-	a := &Activity{Name: d.Name, Transfers: []Transfer{}, Recent: []Transfer{}, Moves: d.Moves()}
+	a := &Activity{Name: d.Name, Offline: d.Offline(), Transfers: []Transfer{}, Recent: []Transfer{}, Moves: d.Moves()}
 	var moved []Transfer // counted right already
 	d.track.mu.Lock()
 	for _, x := range d.track.live {

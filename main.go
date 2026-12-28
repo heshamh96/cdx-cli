@@ -94,6 +94,8 @@ func target(s string) (string, string, error) {
 	return "", "", fmt.Errorf("%q is not in a cdx drive; use account:path or a path inside a drive folder", s)
 }
 
+var errNoAccounts = errors.New("no accounts yet; add one with: cdx login google  or  cdx login onedrive")
+
 func pick(args []string) ([]*state.Account, error) {
 	st, err := state.Load()
 	if err != nil {
@@ -101,7 +103,7 @@ func pick(args []string) ([]*state.Account, error) {
 	}
 	if len(args) == 0 {
 		if len(st.Accounts) == 0 {
-			return nil, errors.New("no accounts yet; add one with: cdx login google  or  cdx login onedrive")
+			return nil, errNoAccounts
 		}
 		return st.Accounts, nil
 	}
@@ -248,6 +250,7 @@ func newRoot() *cobra.Command {
 			return err
 		}
 		forgetMoves(n)
+		drive.ForgetListings(n)
 		text := "Signed out of " + n
 		if left != "" {
 			text += "\nFiles that may not be online yet were kept in " + left
@@ -288,6 +291,12 @@ func newRoot() *cobra.Command {
 					r[2] = fmt.Sprintf("uploading %d", v.Live.Moving)
 				} else if v.Live.Uploading > 0 {
 					r[2] = "syncing" // also small changes, such as dates
+				}
+				if v.Live.Offline {
+					r[2] = "no internet"
+					if v.Live.Uploading > 0 {
+						r[2] += fmt.Sprintf(", %d waiting", v.Live.Uploading)
+					}
 				}
 				if v.Paused {
 					r[2] = v.pauseView.String()

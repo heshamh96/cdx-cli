@@ -305,6 +305,7 @@ t_activity() {
 t_errors() {
   "$CDX" status 2>&1 | grep -q "no accounts yet" || fail "empty status"
   [ "$("$CDX" --json status)" = "[]" ] || fail "json empty"
+  [ "$("$CDX" --json activity)" = "[]" ] || fail "json activity empty"
   "$CDX" login google 2>&1 | grep -q "client-id" || fail "missing key message"
   mkdir -p "$MNT"; echo mine > "$MNT/mine"
   "$CDX" login local --name d --root "$CLOUD" >/dev/null

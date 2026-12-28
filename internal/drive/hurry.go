@@ -23,12 +23,12 @@ type hurry struct {
 
 type hurrying struct{}
 
-func (h *hurry) connect(ctx context.Context, name string) {
+func (h *hurry) connect(ctx context.Context, d *Drive) {
 	st, err := state.Load()
 	if err != nil {
 		return
 	}
-	a, err := st.Get(name)
+	a, err := st.Get(d.Name)
 	if err != nil {
 		return
 	}
@@ -39,6 +39,7 @@ func (h *hurry) connect(ctx context.Context, name string) {
 		}
 		return
 	}
+	d.watch(f)
 	h.mu.Lock()
 	h.own = f
 	h.mu.Unlock()

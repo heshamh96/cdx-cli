@@ -316,12 +316,13 @@ func (d *Drive) unblock(p string) {
 	}
 }
 
-// halted tells whether a transfer ended because of a pause or a cancel.
+// halted tells whether a transfer ended because of a pause, a cancel, or the
+// internet, and not because something is wrong.
 func halted(err error) bool {
 	if err == nil {
 		return false
 	}
-	for _, e := range []error{errPaused, errCancelled, errTwice} {
+	for _, e := range []error{errPaused, errCancelled, errTwice, errOffline} {
 		if errors.Is(err, e) || strings.Contains(err.Error(), e.Error()) {
 			return true
 		}
