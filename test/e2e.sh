@@ -123,6 +123,21 @@ t_logout() {
   "$CDX" login local --name d --root "$CLOUD" >/dev/null || fail login; "$CDX" logout d >/dev/null || fail logout
   [ ! -e "$v" ] && [ ! -e "$m" ] || fail "copies stayed"; [ -f "$CLOUD/x" ] || fail "LOST THE ONLINE FILE"
 }
+t_signin() {
+  # The keys are made up: the sign-in only has to wait for a browser.
+  local port='(exec 3<>/dev/tcp/127.0.0.1/53682) 2>/dev/null'
+  eval "$port" && { echo "skipped: a real sign-in is waiting"; return; }
+  "$CDX" login google --name one --client-id x --client-secret y --no-browser 2>"$HOMEDIR/one" & local one=$!
+  wait_for 20 "$port"
+  "$CDX" --json login google --name two --client-id x --client-secret y --no-browser 2>"$HOMEDIR/two" & local two=$!
+  wait_for 20 '! kill -0 '$one' 2>/dev/null'; grep -q "another sign-in" "$HOMEDIR/one" || fail "the old one did not say why"
+  wait_for 20 'grep -q "auth?state" "$HOMEDIR/two"'; eval "$port" || fail "the new one is not waiting"
+  # The app is closed: its sign-in must not stay behind.
+  kill $two; wait $two 2>/dev/null
+  (trap '' TERM; "$CDX" --json login google --name three --client-id x --client-secret y --no-browser 2>"$HOMEDIR/three" & sleep 3)
+  wait_for 20 "! $port"; grep -q "app was closed" "$HOMEDIR/three" || fail "left behind"
+  [ -z "$(grep '^\[' "$CDX_HOME/accounts.conf" | grep -v two)" ] || fail "unfinished accounts stayed"
+}
 t_mirror() {
   mkdir "$CLOUD/m"; echo a > "$CLOUD/m/a"; start; L="$HOMEDIR/local"
   "$CDX" mirror add d:m "$L" >/dev/null || fail add
@@ -212,7 +227,7 @@ run() {
   trap '"$CDX" down d >/dev/null 2>&1' EXIT
   "t_$1"
 }
-tests=${TESTS:-"free open_file write keep rename limit restart versions delete logout mirror copy menu busy activity errors"}
+tests=${TESTS:-"free open_file write keep rename limit restart versions delete logout signin mirror copy menu busy activity errors"}
 case $tests in *versions*) command -v go >/dev/null && for v in 0.1.0 0.2.0; do (cd "$HERE/.." && CGO_ENABLED=0 go build -ldflags "-X main.version=$v" -o "$BASE/cdx-$v" .) || exit 1; done ;; esac
 for t in $tests; do ( run "$t" ) > "$BASE/$t.log" 2>&1 & eval "p_$t=$!"; done
 bad=0

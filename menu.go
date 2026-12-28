@@ -219,6 +219,9 @@ func confirmDelete(paths []string) (bool, error) {
 	if len(paths) > 1 {
 		text = "This deletes them from this device and from the cloud. You can restore them from the trash online."
 	}
+	if answer, ok, err := drive.Window("ask", title, text, "Delete"); ok {
+		return answer == "yes", err
+	}
 	if runtime.GOOS == "darwin" {
 		out, err := exec.Command("osascript", "-e", "on run argv", "-e", "tell current application to activate",
 			"-e", `display alert (item 1 of argv) message (item 2 of argv) as critical buttons {"Cancel", "Delete"} default button "Cancel" cancel button "Cancel"`, "-e", "end run", title, text).Output()
@@ -305,6 +308,9 @@ func menuRun(ctx context.Context, action string, paths []string) (string, error)
 }
 
 func notify(msg string) {
+	if _, ok, _ := drive.Window("notify", msg); ok {
+		return
+	}
 	if runtime.GOOS == "darwin" {
 		_ = exec.Command("osascript", "-e", "on run argv", "-e", `display notification (item 1 of argv) with title "cdx"`, "-e", "end run", msg).Run()
 		return
@@ -330,6 +336,9 @@ func clipboard(s string) error {
 
 // askFolder returns "" when the person cancels.
 func askFolder() (string, error) {
+	if dir, ok, err := drive.Window("folder", "Copy to"); ok {
+		return dir, err
+	}
 	tools := [][]string{{"zenity", "--file-selection", "--directory", "--title=Copy to"}, {"kdialog", "--getexistingdirectory", "."}}
 	if runtime.GOOS == "darwin" {
 		tools = [][]string{{"osascript", "-e", `POSIX path of (choose folder with prompt "Copy to")`}}

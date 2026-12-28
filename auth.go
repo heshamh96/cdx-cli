@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -133,14 +135,20 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 			fmt.Fprintln(os.Stderr, "Sign in with your browser. If it doesn't open, go to:\n"+u)
 			return openBrowser(u)
 		}
-		if _, err := config.CreateRemote(ctx, o.name, p.backend, params, opt); err != nil {
+		signedIn, err := claimSignIn(func() { config.DeleteRemote(o.name) })
+		if err != nil {
+			return nil, err
+		}
+		_, err = config.CreateRemote(ctx, o.name, p.backend, params, opt)
+		signedIn()
+		if err != nil {
 			config.DeleteRemote(o.name)
 			return nil, fmt.Errorf("sign-in failed: %w", err)
 		}
 		var tok struct {
 			AccessToken string `json:"access_token"`
 		}
-		err := json.Unmarshal([]byte(config.GetValue(o.name, "token")), &tok)
+		err = json.Unmarshal([]byte(config.GetValue(o.name, "token")), &tok)
 		if err == nil {
 			a.Email, err = fetchEmail(ctx, p.userURL, tok.AccessToken)
 		}
@@ -178,6 +186,53 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 		return nil, err
 	}
 	return a, nil
+}
+
+// claimSignIn makes this the only sign-in that waits for the browser: all use
+// the same port. Older ones, also those left behind by an app that is gone,
+// see the new claim, clean up and end. Call done once the browser has answered.
+func claimSignIn(cleanup func()) (done func(), err error) {
+	file := filepath.Join(state.Home(), "run", "login")
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		return nil, err
+	}
+	mine := fmt.Sprint(os.Getpid(), " ", time.Now().UnixNano())
+	if err := os.WriteFile(file, []byte(mine), 0o600); err != nil {
+		return nil, err
+	}
+	for i := 0; ; i++ {
+		l, err := net.Listen("tcp", oauthutil.RedirectURL[len("http://"):len(oauthutil.RedirectURL)-1])
+		if err == nil {
+			l.Close()
+			break
+		}
+		if i == 25 {
+			return nil, errors.New("another program is waiting for a sign-in; close it, then try again")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	parent := os.Getppid()
+	var mu sync.Mutex // so that done never returns during a cleanup
+	over := false
+	go func() {
+		for {
+			time.Sleep(300 * time.Millisecond)
+			mu.Lock()
+			if over {
+				mu.Unlock()
+				return
+			}
+			now, err := os.ReadFile(file)
+			newer := err == nil && string(now) != mine
+			if newer || (asJSON && os.Getppid() != parent) {
+				cleanup()
+				fmt.Fprintln(os.Stderr, "Stopped waiting for the browser: another sign-in started, or the app was closed.")
+				os.Exit(1)
+			}
+			mu.Unlock()
+		}
+	}()
+	return func() { mu.Lock(); over = true; mu.Unlock() }, nil
 }
 
 // driveFolder names a drive cdx-<email>-<service>. The cdx- prefix is always

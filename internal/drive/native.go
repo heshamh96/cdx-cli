@@ -72,9 +72,24 @@ func Helper() string {
 	return ""
 }
 
+// Window shows something with the app's name and icon on a Mac. ok is false
+// where the app is missing.
+func Window(args ...string) (answer string, ok bool, err error) {
+	h := Helper()
+	if h == "" {
+		return "", false, nil
+	}
+	if args[0] == "notify" { // may wait until the user allows notifications
+		return "", true, exec.Command(h, args...).Start()
+	}
+	answer, err = runHelper(h, args...)
+	return answer, true, err
+}
+
 func runHelper(helper string, args ...string) (string, error) {
 	limit := 90 * time.Second
-	if args[0] == "download" {
+	switch args[0] {
+	case "download", "ask", "folder": // people may take their time
 		limit = 6 * time.Hour
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
