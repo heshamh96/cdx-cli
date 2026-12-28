@@ -3,7 +3,7 @@
 Google Drive and OneDrive as ordinary folders on Linux and macOS, from one command line tool.
 
 - See every online file without downloading it. Files download when you open them.
-- **Free up space**: remove the local copy, keep the file online.
+- **Free up space**: remove the local copy, keep the file online. This also works on files marked *always keep*, and removes the mark.
 - **Keep on this device**: chosen files and folders are always local.
 - **Synced folders**: two-way sync with a normal folder that works fully offline.
 
@@ -46,7 +46,7 @@ Signing in adds cdx actions to your file manager: free up space, keep on this de
 
 ## Markers
 
-Files and folders show whether they are online only, on this device or always kept.
+A green circle with a check means a file, or everything in a folder, is on this device. A cloud means it is online.
 
 - **Finder**: when Cloud-Drive-X is installed. Drives then appear under *Locations*.
 - **GNOME Files, Nemo and Caja**: with `nautilus-python`, `nemo-python` or `python-caja` installed. Restart the file manager once after signing in.

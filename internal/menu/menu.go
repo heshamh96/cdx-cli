@@ -34,13 +34,10 @@ func shell(cmd []string, id string) string {
 //go:embed markers.py
 var markers string
 
-// icons are the markers' pictures: a cloud, a check, a filled check when kept, and an arrow.
+// icons are the markers' pictures.
 var icons = map[string]string{
-	"online":    `<circle cx="8" cy="8" r="8" fill="#fff"/><path d="M4.6 11.5a2.3 2.3 0 0 1-.2-4.6 3.4 3.4 0 0 1 6.6-.5 2.6 2.6 0 0 1 .3 5.1z" fill="none" stroke="#1a73e8" stroke-width="1.4"/>`,
-	"partial":   `<circle cx="8" cy="8" r="8" fill="#fff"/><path d="M4.6 11.5a2.3 2.3 0 0 1-.2-4.6 3.4 3.4 0 0 1 6.6-.5 2.6 2.6 0 0 1 .3 5.1z" fill="#1a73e8"/>`,
-	"local":     `<circle cx="8" cy="8" r="7.5" fill="#fff" stroke="#1e8e3e"/><path d="M4.5 8.3 7 10.8l4.6-5" fill="none" stroke="#1e8e3e" stroke-width="1.8"/>`,
-	"kept":      `<circle cx="8" cy="8" r="8" fill="#1e8e3e"/><path d="M4.5 8.3 7 10.8l4.6-5" fill="none" stroke="#fff" stroke-width="1.8"/>`,
-	"uploading": `<circle cx="8" cy="8" r="8" fill="#1a73e8"/><path d="M8 12V4.5M4.8 7.6 8 4.4l3.2 3.2" fill="none" stroke="#fff" stroke-width="1.6"/>`,
+	"online": `<circle cx="8" cy="8" r="8" fill="#fff"/><path d="M4.6 11.5a2.3 2.3 0 0 1-.2-4.6 3.4 3.4 0 0 1 6.6-.5 2.6 2.6 0 0 1 .3 5.1z" fill="none" stroke="#5f6368" stroke-width="1.4"/>`,
+	"local":  `<circle cx="8" cy="8" r="8" fill="#34a853"/><path d="M4.5 8.3 7 10.8l4.6-5" fill="none" stroke="#fff" stroke-width="1.8"/>`,
 }
 
 type file struct {

@@ -50,7 +50,10 @@ t_keep() {
   "$CDX" keep d:k >/dev/null || fail keep
   wait_for 20 '[ "$(status_of k | sort -u)" = local ]'
   [ "$(status_of no)" = online ] || fail "downloaded too much"
-  "$CDX" free d:k/1 2>&1 | grep -q "kept on this device" || fail "freed a kept file"
+  "$CDX" free d:k/1 | grep -q "Freed" || fail "could not free a kept file"
+  [ "$(status_of k/1)" = online ] || fail "kept file not freed"
+  "$CDX" ls d:k | grep -v "k/1$" | grep -vq kept && fail "the rest of the folder lost its mark"
+  "$CDX" ls d:k/1 | grep -q kept && fail "a freed file is still marked"
   "$CDX" free d:k >/dev/null || fail "free kept folder"
   [ "$(status_of k | sort -u)" = online ] || fail "kept folder not freed"
 }

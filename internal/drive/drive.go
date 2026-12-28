@@ -400,18 +400,41 @@ func (d *Drive) Free(p string) (*FreeResult, error) {
 	}
 	d.keepMu.Lock()
 	defer d.keepMu.Unlock()
-	err := state.UpdateAccount(d.Name, func(a *state.Account) error {
+	// Freeing always wins. If p is inside a kept folder, everything around it
+	// stays kept, so only p stops coming back.
+	var around []string
+	a, err := d.account()
+	if err != nil {
+		return nil, err
+	}
+	for _, k := range a.Kept {
+		if k == p || !state.Under(p, k) {
+			continue
+		}
+		for dir := k; dir != p; {
+			es, err := d.List(dir)
+			if err != nil {
+				return nil, err
+			}
+			next := p
+			for _, e := range es {
+				if state.Under(p, e.Path) {
+					next = e.Path
+				} else {
+					around = append(around, e.Path)
+				}
+			}
+			dir = next
+		}
+	}
+	err = state.UpdateAccount(d.Name, func(a *state.Account) error {
 		left := []string{}
 		for _, k := range a.Kept {
-			if state.Under(k, p) {
-				continue
+			if !state.Under(k, p) && !state.Under(p, k) {
+				left = append(left, k)
 			}
-			if state.Under(p, k) {
-				return fmt.Errorf("%s is inside %q, which is kept on this device; run cdx unkeep on that first", p, k)
-			}
-			left = append(left, k)
 		}
-		a.Kept = left
+		a.Kept = append(left, around...)
 		return nil
 	})
 	if err != nil {
@@ -419,6 +442,7 @@ func (d *Drive) Free(p string) (*FreeResult, error) {
 	}
 	r := &FreeResult{Skipped: []string{}}
 	if d.native != nil {
+		d.native.touch(append(append(around, a.Kept...), p)...)
 		return r, d.native.free(p, r)
 	}
 	files := []string{}

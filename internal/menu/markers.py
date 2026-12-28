@@ -1,4 +1,4 @@
-# Marks files in cdx drives: online only, on this device, or always kept.
+# Marks files and folders in cdx drives: a check if on this device, a cloud if not.
 import http.client, json, os, socket, threading, time
 from urllib.parse import quote
 from gi.repository import GLib, GObject, @FM@
@@ -34,7 +34,7 @@ def listing(name, folder):
         entries = json.loads(r.read()) if r.status == 200 else None
     finally:
         c.close()
-    return {os.path.basename(e["path"]): "kept" if e["kept"] else e["status"] for e in entries or []}
+    return {os.path.basename(e["path"]): "local" if e["status"] in ("local", "uploading") else "online" for e in entries or []}
 
 
 class CdxMarkers(GObject.GObject, @FM@.InfoProvider):
@@ -56,7 +56,7 @@ class CdxMarkers(GObject.GObject, @FM@.InfoProvider):
                 if key not in self.folders:
                     self.wake.set()
                 mark = self.folders.get(key, {}).get(base)
-                if mark in ("online", "partial", "local", "kept", "uploading"):
+                if mark:
                     file.add_emblem("cdx-" + mark)
                 break
 

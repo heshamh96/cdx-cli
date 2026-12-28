@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -242,9 +243,17 @@ func TestNativeKeepFree(t *testing.T) {
 	if log, _ := os.ReadFile(m.helper + ".log"); string(log) != "download d "+s(d["id"])+" "+s(n["id"])+"\n" {
 		t.Fatalf("%s", log)
 	}
-	if _, err := m.d.Free("d/x"); err == nil {
-		t.Fatal("freed a file inside a kept folder")
+	if r, err := m.d.Free("d/x"); err != nil || r.Files != 1 {
+		t.Fatal("a kept file was not freed", r, err)
 	}
+	status("d/x", "online")
+	if a, _ := m.d.account(); !slices.Equal(a.Kept, []string{"d/new"}) {
+		t.Fatal(a.Kept)
+	}
+	if err := m.d.Keep("d"); err != nil {
+		t.Fatal(err)
+	}
+	m.ok("GET", "/fp/contents", "", "id", s(x["id"]))
 	m.ok("POST", "/fp/modify", "", "id", s(d["id"]), "name", "e")
 	if m.children("root")["e"]["kept"] != true {
 		t.Fatal("rename lost the mark")
@@ -260,6 +269,22 @@ func TestNativeKeepFree(t *testing.T) {
 	if m.children(s(d["id"]))["x"]["here"] != true {
 		t.Fatal("no badge")
 	}
+	full := func(want bool) {
+		t.Helper()
+		for range 40 {
+			if m.children("root")["e"]["full"] == want {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatal("folder badge is not", want)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go m.d.native.badges(ctx)
+	full(false)
+	m.ok("GET", "/fp/contents", "", "id", s(n["id"]))
+	full(true)
 	m.ok("POST", "/fp/action", `["`+s(x["id"])+`"]`, "name", "link")
 	if got := strings.Join(m.action, " "); got != "link d:e/x" {
 		t.Fatal(got)

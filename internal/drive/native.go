@@ -41,6 +41,7 @@ type native struct {
 
 	mu      sync.Mutex
 	local   map[string]time.Time // files on this Mac: when they arrived
+	turn    int                  // changes with local
 	asked   map[string]time.Time // downloads macOS was asked for
 	busy    map[string]int       // uploads in progress
 	pending int                  // changes macOS has yet to hand over
@@ -170,6 +171,7 @@ func (n *native) close() error {
 
 // watch lists folders again when something changed online.
 func (n *native) watch(ctx context.Context) {
+	go n.badges(ctx)
 	n.signal()
 	n.refreshAll()
 	every := 5 * time.Minute
@@ -355,7 +357,8 @@ func (n *native) stat(ctx context.Context, k *node) (fs.Object, *node, error) {
 type item struct {
 	*node
 	Kept bool `json:"kept"`
-	Here bool `json:"here"` // on this Mac
+	Here bool `json:"here"` // may hold something to free
+	Full bool `json:"full"` // all of it is on this Mac
 }
 
 func (n *native) item(k *node) item {
@@ -374,7 +377,9 @@ func (n *native) items(ks ...*node) []item {
 		_, out[i].Here = n.local[k.ID]
 		n.mu.Unlock()
 		if k.Dir {
-			out[i].Here = true // folders may hold local files; freeing one always works
+			out[i].Here, out[i].Full = true, k.Full
+		} else {
+			out[i].Full = out[i].Here
 		}
 		if a != nil && !k.Gone {
 			out[i].Kept = slices.Contains(a.Kept, n.idx.path(k))
@@ -401,6 +406,65 @@ func (n *native) lookup(ctx context.Context, p string) (*node, error) {
 	}
 }
 
+// held counts the files in a folder that are on this Mac, and all of them. A
+// folder that was never opened counts as one missing file. Callers hold both locks.
+func (n *native) held(k *node, each func(k *node, full bool)) (here, all int) {
+	if !k.Dir {
+		if _, ok := n.local[k.ID]; ok {
+			here = 1
+		}
+		return here, 1
+	}
+	if !k.Listed {
+		all = 1
+	}
+	for _, c := range n.idx.children(k.ID) {
+		h, a := n.held(c, each)
+		here, all = here+h, all+a
+	}
+	if each != nil {
+		each(k, here == all)
+	}
+	return here, all
+}
+
+// badges tells macOS when folders become complete on this Mac, or stop being so.
+func (n *native) badges(ctx context.Context) {
+	var seq int64 = -1
+	turn := -1
+	for t := time.NewTicker(time.Second); ; {
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		n.idx.mu.Lock()
+		n.mu.Lock()
+		var ks []*node
+		if n.idx.seq != seq || n.turn != turn {
+			turn = n.turn
+			n.held(n.idx.get(rootID), func(k *node, full bool) {
+				if k.Full != full && k.ID != rootID {
+					c := *k
+					c.Full = full
+					ks = append(ks, &c)
+				}
+			})
+		}
+		n.mu.Unlock()
+		err := n.idx.save(ks...)
+		seq = n.idx.seq
+		n.idx.mu.Unlock()
+		if err != nil {
+			fs.Errorf(nil, "cdx: %v", err)
+		}
+		if len(ks) > 0 {
+			n.signal()
+		}
+	}
+}
+
 func (n *native) status(k *node) string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -413,24 +477,12 @@ func (n *native) status(k *node) string {
 		}
 		return "online"
 	}
-	here, all := 0, 0
-	n.idx.walk(k, func(c *node) {
-		if c.Dir {
-			if !c.Listed {
-				all++
-			}
-			return
-		}
-		all++
-		if _, ok := n.local[c.ID]; ok {
-			here++
-		}
-	})
+	here, all := n.held(k, nil)
 	switch {
-	case here == 0:
-		return "online"
 	case here == all:
 		return "local"
+	case here == 0:
+		return "online"
 	}
 	return "partial"
 }
@@ -464,11 +516,17 @@ func (n *native) list(ctx context.Context, p string) ([]Entry, error) {
 }
 
 // touch makes macOS read an item again, such as after its kept mark changed.
-func (n *native) touch(p string) {
+func (n *native) touch(ps ...string) {
 	n.idx.mu.Lock()
-	if k, rest := n.idx.find(p); rest == "" {
-		c := *k
-		_ = n.idx.save(&c)
+	var ks []*node
+	for _, p := range ps {
+		if k, rest := n.idx.find(p); rest == "" {
+			c := *k
+			ks = append(ks, &c)
+		}
+	}
+	if err := n.idx.save(ks...); err != nil {
+		fs.Errorf(nil, "cdx: %v", err)
 	}
 	n.idx.mu.Unlock()
 	n.signal()
@@ -508,6 +566,7 @@ func (n *native) evict(ids []string) (map[string]bool, error) {
 		for _, id := range strings.Fields(out) {
 			done[id] = true
 			delete(n.local, id)
+			n.turn++
 			delete(n.asked, id)
 		}
 		n.mu.Unlock()
@@ -516,7 +575,6 @@ func (n *native) evict(ids []string) (map[string]bool, error) {
 }
 
 func (n *native) free(p string, r *FreeResult) error {
-	n.touch(p)
 	n.idx.mu.Lock()
 	k, rest := n.idx.find(p)
 	var ks []*node
@@ -775,6 +833,7 @@ func (n *native) create(r *http.Request) (*item, error) {
 func (n *native) arrived(id string) {
 	n.mu.Lock()
 	n.local[id] = time.Now()
+	n.turn++
 	n.mu.Unlock()
 }
 
@@ -1039,6 +1098,7 @@ func (n *native) present(r io.Reader) error {
 		}
 	}
 	n.local = now
+	n.turn++
 	n.mu.Unlock()
 	n.idx.mu.Unlock()
 	n.moved(changed)
