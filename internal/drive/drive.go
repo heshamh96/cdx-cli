@@ -23,6 +23,7 @@ import (
 
 	"github.com/rclone/rclone/cmd/mountlib"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/vfs"
 	"github.com/rclone/rclone/vfs/vfscache"
 	"github.com/rclone/rclone/vfs/vfscommon"
@@ -77,6 +78,7 @@ type Status struct {
 	Moving     int    `json:"moving"`    // files being sent right now
 	Activity   string `json:"activity"`
 	Error      string `json:"error"`
+	Version    string `json:"version"` // of the program that runs the drive
 }
 
 // meta mirrors the JSON rclone saves beside each cached file.
@@ -379,7 +381,7 @@ func sorted(out []Entry) []Entry {
 	return out
 }
 
-func (d *Drive) exists(p string) error {
+func (d *Drive) Exists(p string) error {
 	var err error
 	if d.native != nil {
 		_, err = d.native.lookup(context.Background(), p)
@@ -419,7 +421,7 @@ func (d *Drive) evict(p string, until time.Time) (bool, int64) {
 
 // Free removes local copies under p. The online files are not touched.
 func (d *Drive) Free(p string) (*FreeResult, error) {
-	if err := d.exists(p); err != nil {
+	if err := d.Exists(p); err != nil {
 		return nil, err
 	}
 	d.keepMu.Lock()
@@ -484,7 +486,7 @@ func (d *Drive) Free(p string) (*FreeResult, error) {
 }
 
 func (d *Drive) Keep(p string) error {
-	if err := d.exists(p); err != nil {
+	if err := d.Exists(p); err != nil {
 		return err
 	}
 	err := state.UpdateAccount(d.Name, func(a *state.Account) error {
@@ -521,6 +523,79 @@ func (d *Drive) Unkeep(p string) error {
 		d.native.touch(p)
 	}
 	return err
+}
+
+// Delete removes a file or folder here and online, where it goes to the
+// service's trash.
+func (d *Drive) Delete(ctx context.Context, p string) error {
+	if p == "" {
+		return errors.New("the drive itself cannot be deleted")
+	}
+	if err := d.Exists(p); err != nil {
+		return err
+	}
+	a, err := d.account()
+	if err != nil {
+		return err
+	}
+	for _, m := range a.Mirrors {
+		if state.Under(m.Remote, p) {
+			return fmt.Errorf("%s is synced with %s; stop syncing it first", m.Remote, m.Local)
+		}
+	}
+	if d.native != nil {
+		k, err := d.native.lookup(ctx, p)
+		if err != nil {
+			return err
+		}
+		if err := d.native.remove(ctx, k, true, ""); err != nil {
+			return err
+		}
+		d.native.signal()
+	} else if err := d.deleteMounted(ctx, p); err != nil {
+		return err
+	}
+	return state.UpdateAccount(d.Name, func(a *state.Account) error {
+		left := []string{}
+		for _, k := range a.Kept {
+			if !state.Under(k, p) {
+				left = append(left, k)
+			}
+		}
+		a.Kept = left
+		return nil
+	})
+}
+
+func (d *Drive) deleteMounted(ctx context.Context, p string) error {
+	node, err := d.vfs.Stat(p)
+	if err != nil {
+		return err
+	}
+	if !node.IsDir() {
+		return node.Remove()
+	}
+	// The folder goes to the trash as one item, so it can be restored as one.
+	// An upload that ends afterwards would bring it back.
+	waiting := 0
+	files := []string{}
+	d.walkCache(p, func(f string, m *meta) {
+		files = append(files, f)
+		if m.Dirty {
+			waiting++
+		}
+	})
+	if waiting > 0 {
+		return fmt.Errorf("%d files in it are still uploading; try again when they are online", waiting)
+	}
+	if err := operations.Purge(ctx, d.vfs.Fs(), p); err != nil {
+		return err
+	}
+	for _, f := range files {
+		d.cache.Remove(f)
+	}
+	d.vfs.FlushDirCache()
+	return nil
 }
 
 // Refresh forgets cached folder listings after files were added online.
@@ -687,7 +762,7 @@ func (d *Drive) Run(ctx context.Context) {
 }
 
 func (d *Drive) Status() *Status {
-	s := &Status{Name: d.Name}
+	s := &Status{Name: d.Name, Version: state.Version}
 	if d.native != nil {
 		d.native.fill(context.Background(), s)
 	} else {

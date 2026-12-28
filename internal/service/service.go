@@ -117,6 +117,8 @@ func handler(d *drive.Drive, stop func()) http.Handler {
 	on("GET /status", func(*http.Request, string) (any, error) { return d.Status(), nil })
 	on("GET /ls", func(_ *http.Request, p string) (any, error) { return d.List(p) })
 	on("POST /free", func(_ *http.Request, p string) (any, error) { return d.Free(p) })
+	on("GET /exists", func(_ *http.Request, p string) (any, error) { return ok, d.Exists(p) })
+	on("POST /delete", func(r *http.Request, p string) (any, error) { return ok, d.Delete(r.Context(), p) })
 	on("POST /keep", func(_ *http.Request, p string) (any, error) { return ok, d.Keep(p) })
 	on("POST /unkeep", func(_ *http.Request, p string) (any, error) { return ok, d.Unkeep(p) })
 	on("POST /sync", func(*http.Request, string) (any, error) { d.Kick(); return ok, nil })
@@ -161,6 +163,9 @@ func Call(name, method, route, p string, out any) error {
 	if res.StatusCode != http.StatusOK {
 		var e struct{ Error string }
 		_ = json.Unmarshal(b, &e)
+		if e.Error == "" {
+			return fmt.Errorf("%s runs on another version of cdx; stop and start it first", name)
+		}
 		return errors.New(e.Error)
 	}
 	if out == nil {
@@ -215,10 +220,19 @@ func Host(args ...string) *exec.Cmd {
 	return exec.Command(args[0], args[1:]...)
 }
 
+// Up starts a drive. One that an older version runs is restarted, unless it
+// still has changes to send. The older program could be the app's or cdx's own.
 func Up(name string) error {
 	if Running(name) {
-		return nil
+		var s drive.Status
+		if err := Call(name, "GET", "/status", "", &s); err != nil || s.Uploading > 0 || !state.Older(s.Version, state.Version) {
+			return nil
+		}
+		if err := Down(name); err != nil {
+			return err
+		}
 	}
+	repairAutostart(name)
 	args, err := serveCommand(name)
 	if err != nil {
 		return err
@@ -309,6 +323,39 @@ func Autostart(name string, on bool) error {
 		}
 	}
 	return nil
+}
+
+// repairAutostart takes over from a program that was uninstalled, such as the
+// app when only the command line stays.
+func repairAutostart(name string) {
+	st, err := state.Load()
+	if err != nil {
+		return
+	}
+	a, err := st.Get(name)
+	h, herr := os.UserHomeDir()
+	if err != nil || herr != nil || !a.Autostart {
+		return
+	}
+	p, start, end := filepath.Join(h, ".config", "systemd", "user", unit(name)+".service"), `ExecStart="`, `"`
+	if runtime.GOOS == "darwin" {
+		p, start, end = filepath.Join(h, "Library", "LaunchAgents", "net.meta-thinking.cdx."+name+".plist"), "<array>\n    <string>", "</string>"
+	}
+	b, _ := os.ReadFile(p)
+	_, rest, _ := strings.Cut(string(b), start)
+	program, rest, found := strings.Cut(rest, end)
+	if found && program == "flatpak" {
+		_, id, _ := strings.Cut(rest, `"--command=cdx" "`)
+		id, _, _ = strings.Cut(id, `"`)
+		if Host("flatpak", "info", id).Run() == nil {
+			return
+		}
+	} else if found && Host("test", "-x", program).Run() == nil {
+		return
+	}
+	if err := Autostart(name, true); err != nil {
+		fmt.Fprintln(os.Stderr, "start at login:", err)
+	}
 }
 
 func systemdUnit(name string, args []string) string {

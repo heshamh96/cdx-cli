@@ -15,6 +15,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"github.com/heshamh96/cdx-cli/internal/drive"
 	"github.com/heshamh96/cdx-cli/internal/service"
@@ -27,6 +28,7 @@ var (
 )
 
 func main() {
+	state.Version = version
 	root := newRoot()
 	if err := root.Execute(); err != nil {
 		if asJSON {
@@ -243,6 +245,16 @@ func newRoot() *cobra.Command {
 		return say(map[string]any{"ok": true, "left": left}, "%s", text)
 	}}
 
+	upgrade := false
+	up := each("up", "Start drives", "%s is running", func(n string) error {
+		if upgrade && !service.Running(n) {
+			return nil
+		}
+		return service.Up(n)
+	})
+	up.Flags().BoolVar(&upgrade, "running", false, "only drives that are running, to move them to this version")
+	_ = up.Flags().MarkHidden("running")
+
 	status := &cobra.Command{Use: "status [account]", Aliases: []string{"accounts"}, Short: "Show accounts, space and activity", Args: cobra.MaximumNArgs(1), RunE: func(_ *cobra.Command, args []string) error {
 		if st, err := state.Load(); err == nil && len(st.Accounts) == 0 && asJSON {
 			return say([]accountView{}, "")
@@ -321,6 +333,29 @@ func newRoot() *cobra.Command {
 			return say(map[string]bool{"ok": true}, msg, n+":"+p)
 		}
 	}
+	yes := false
+	del := &cobra.Command{Use: "delete <path>...", Aliases: []string{"rm"}, Short: "Delete from this device and from the cloud", Args: cobra.MinimumNArgs(1),
+		Long: "Delete files or folders from this device and from the cloud. They go to the trash of Google Drive or the recycle bin of OneDrive, where you can restore them.",
+		RunE: func(c *cobra.Command, args []string) error {
+			if !yes {
+				if asJSON || !term.IsTerminal(int(os.Stdin.Fd())) {
+					return errors.New("this deletes from the cloud too; add --yes to confirm")
+				}
+				fmt.Printf("Delete %s from this device and the cloud? [y/N] ", strings.Join(args, ", "))
+				var answer string
+				_, _ = fmt.Scanln(&answer)
+				if a := strings.ToLower(answer); a != "y" && a != "yes" {
+					return errors.New("nothing was deleted")
+				}
+			}
+			where, err := deletePaths(args)
+			if err != nil {
+				return err
+			}
+			return say(map[string]bool{"ok": true}, "Deleted. You can restore it from %s.", where)
+		}}
+	del.Flags().BoolVarP(&yes, "yes", "y", false, "do not ask")
+
 	link := pathCmd("link", "Create a sharing link (anyone with it can view)", func(n, p string) error {
 		var r struct {
 			URL string `json:"url"`
@@ -473,11 +508,11 @@ func newRoot() *cobra.Command {
 	}}
 
 	root.AddCommand(li, logout, status, activityCmd(), ls, free,
-		each("up", "Start drives", "%s is running", service.Up),
+		up,
 		each("down", "Stop drives", "%s is stopped", service.Down),
 		each("sync", "Check for work now", "%s is checking", func(n string) error { return service.Call(n, "POST", "/sync", "", nil) }),
 		pathCmd("keep", "Always keep a file or folder on this device", simple("/keep", "%s will stay on this device")),
 		pathCmd("unkeep", "Stop always keeping a file or folder", simple("/unkeep", "%s may now be removed locally when space is needed")),
-		link, cp, menuCmd(), mirror, limit, auto, open, serve)
+		link, del, cp, menuCmd(), mirror, limit, auto, open, serve)
 	return root
 }

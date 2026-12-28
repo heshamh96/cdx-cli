@@ -85,6 +85,36 @@ t_restart() {
   "$CDX" logout d >/dev/null || fail logout
   [ -f "$CLOUD/f" ] || fail "logout deleted online files"
 }
+t_versions() { # the app and the command line installed together, one of them older
+  local old="$BASE/cdx-0.1.0" new="$BASE/cdx-0.2.0"
+  [ -x "$new" ] || { echo "note  no go: versions not checked"; return; }
+  runs() { "$new" --json status d | grep -o '"version": *"[^"]*"'; }
+  CDX=$old; echo v1 > "$CLOUD/f"; start; runs | grep -q 0.1.0 || fail "should run the old one"
+  sed -i.bak 's/"name": "d"/"name": "d", "newer": 1/' "$CDX_HOME/state.json"
+  "$old" limit d 5G >/dev/null || fail limit; grep -q '"newer": 1' "$CDX_HOME/state.json" || fail "the old one dropped a newer setting"
+  "$new" ls d: | grep -q f || fail "new cdx, old drive"
+  "$new" up d >/dev/null || fail "new up"; runs | grep -q 0.2.0 || fail "should move to the new one"
+  [ "$(cat "$MNT/f")" = v1 ] || fail content
+  "$old" up d >/dev/null; runs | grep -q 0.2.0 || fail "the old one must not take over"
+  "$old" free d:f >/dev/null || fail "old cdx, new drive"
+  "$new" down d >/dev/null; "$new" up --running >/dev/null; "$new" status d | grep -q stopped || fail "must not start a stopped drive"
+}
+t_delete() {
+  mkdir -p "$CLOUD/dir/sub" "$CLOUD/m"; echo a > "$CLOUD/dir/sub/a"; echo b > "$CLOUD/b"; echo c > "$CLOUD/c"; start
+  cat "$MNT/dir/sub/a" "$MNT/b" >/dev/null; "$CDX" keep d:dir >/dev/null
+  "$CDX" delete d:b </dev/null 2>&1 | grep -q -- "--yes" || fail "should ask first"
+  "$CDX" --json delete d:b | grep -q error || fail "json should need --yes"; [ -f "$CLOUD/b" ] || fail "DELETED WITHOUT ASKING"
+  "$CDX" delete --yes d:b d:nothing >/dev/null 2>&1 && fail "a missing file should be an error"
+  [ -f "$CLOUD/b" ] || fail "should check all paths first"
+  "$CDX" delete --yes d:b >/dev/null || fail file
+  [ ! -e "$CLOUD/b" ] || fail "file still online"; wait_for 12 '[ ! -e "$MNT/b" ]'
+  "$CDX" delete -y "$MNT/dir" | grep -q Deleted || fail folder
+  [ ! -e "$CLOUD/dir" ] || fail "folder still online"; wait_for 12 '[ ! -e "$MNT/dir" ]'
+  grep -q '"dir"' "$CDX_HOME/state.json" && fail "kept mark stayed"
+  "$CDX" delete -y d: >/dev/null 2>&1 && fail "deleted the drive"; [ -f "$CLOUD/c" ] || fail "LOST A FILE"
+  "$CDX" mirror add d:m "$HOMEDIR/local" >/dev/null || fail mirror
+  "$CDX" delete -y d:m 2>&1 | grep -q "stop syncing" || fail "deleted a synced folder"
+}
 t_mirror() {
   mkdir "$CLOUD/m"; echo a > "$CLOUD/m/a"; start; L="$HOMEDIR/local"
   "$CDX" mirror add d:m "$L" >/dev/null || fail add
@@ -174,7 +204,8 @@ run() {
   trap '"$CDX" down d >/dev/null 2>&1' EXIT
   "t_$1"
 }
-tests=${TESTS:-"free open_file write keep rename limit restart mirror copy menu busy activity errors"}
+tests=${TESTS:-"free open_file write keep rename limit restart versions delete mirror copy menu busy activity errors"}
+case $tests in *versions*) command -v go >/dev/null && for v in 0.1.0 0.2.0; do (cd "$HERE/.." && CGO_ENABLED=0 go build -ldflags "-X main.version=$v" -o "$BASE/cdx-$v" .) || exit 1; done ;; esac
 for t in $tests; do ( run "$t" ) > "$BASE/$t.log" 2>&1 & eval "p_$t=$!"; done
 bad=0
 for t in $tests; do

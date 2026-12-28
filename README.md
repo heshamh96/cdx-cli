@@ -21,6 +21,7 @@ cdx activity --watch        # what is uploading and downloading
 cdx ls google:Photos        # which files are on this device?
 cdx free google:Photos      # remove local copies, keep them online
 cdx keep google:Work        # always keep on this device
+cdx delete google:old.pdf   # delete here and online; asks first
 cdx limit google 20G        # least recently used files are freed above this
 cdx mirror add onedrive:Docs ~/Docs-offline
 cdx copy google:report.pdf onedrive:Work      # between drives
@@ -39,7 +40,7 @@ Every path can be `account:path` or a real path inside the drive folder. Add `--
 
 ## Right-click menu
 
-Signing in adds cdx actions to your file manager: free up space, keep on this device, copy sharing link, and copy to another drive. Turn them off with `cdx menu off`.
+Signing in adds cdx actions to your file manager: free up space, keep on this device, copy sharing link, copy to another drive, and delete from this device and the cloud. Turn them off with `cdx menu off`.
 
 - **GNOME Files**: under *cdx* if `nautilus-python` is installed, otherwise under *Scripts*.
 - **Dolphin, Nemo and Caja**: in the right-click menu.

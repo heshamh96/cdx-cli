@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/heshamh96/cdx-cli/internal/drive"
 	"github.com/heshamh96/cdx-cli/internal/menu"
 	"github.com/heshamh96/cdx-cli/internal/service"
+	"github.com/heshamh96/cdx-cli/internal/state"
 )
 
 func menuOn() error {
@@ -160,6 +162,75 @@ func menuCmd() *cobra.Command {
 	return c
 }
 
+// deletePaths removes files here and online, and says where they went. All
+// paths are checked before the first one is deleted.
+func deletePaths(paths []string) (string, error) {
+	st, err := state.Load()
+	if err != nil {
+		return "", err
+	}
+	type item struct{ account, path string }
+	var items []item
+	where := ""
+	for _, p := range paths {
+		n, rel, err := target(p)
+		if err != nil {
+			return "", err
+		}
+		if rel == "" {
+			return "", errors.New("the drive itself cannot be deleted")
+		}
+		if a, err := st.Get(n); err == nil {
+			bin := map[string]string{"google": "the trash in Google Drive", "onedrive": "the recycle bin in OneDrive"}[a.Provider]
+			if where != "" && !strings.Contains(where, bin) {
+				bin = where + " or " + bin
+			} else if where != "" {
+				bin = where
+			}
+			where = bin
+		}
+		if err := service.Call(n, "GET", "/exists", rel, nil); err != nil {
+			return "", err
+		}
+		items = append(items, item{n, rel})
+	}
+	for _, i := range items {
+		if err := service.Call(i.account, "POST", "/delete", i.path, nil); err != nil {
+			return "", err
+		}
+	}
+	if where == "" {
+		where = "the trash online"
+	}
+	return where, nil
+}
+
+// confirmDelete asks in a window. Without one, nothing may be deleted.
+func confirmDelete(paths []string) (bool, error) {
+	what := fmt.Sprintf("%d items", len(paths))
+	if len(paths) == 1 {
+		what = "“" + filepath.Base(paths[0]) + "”"
+	}
+	title, text := "Delete "+what+"?", "This deletes it from this device and from the cloud. You can restore it from the trash online."
+	if len(paths) > 1 {
+		text = "This deletes them from this device and from the cloud. You can restore them from the trash online."
+	}
+	if runtime.GOOS == "darwin" {
+		out, err := exec.Command("osascript", "-e", "on run argv", "-e", "tell current application to activate",
+			"-e", `display alert (item 1 of argv) message (item 2 of argv) as critical buttons {"Cancel", "Delete"} default button "Cancel" cancel button "Cancel"`, "-e", "end run", title, text).Output()
+		return err == nil && strings.Contains(string(out), "Delete"), nil
+	}
+	for _, t := range [][]string{
+		{"zenity", "--question", "--no-markup", "--icon=user-trash", "--title=Cloud-Drive-X", "--text=" + title + "\n\n" + text, "--ok-label=Delete", "--cancel-label=Cancel", "--default-cancel"},
+		{"kdialog", "--title", "Cloud-Drive-X", "--warningcontinuecancel", title + "\n\n" + text, "--continue-label", "Delete"},
+	} {
+		if service.Host("sh", "-c", "command -v "+t[0]).Run() == nil {
+			return service.Host(t...).Run() == nil, nil
+		}
+	}
+	return false, errors.New("install zenity or kdialog to confirm, or use: cdx delete")
+}
+
 func menuRun(ctx context.Context, action string, paths []string) (string, error) {
 	into := ""
 	if action == "copy" {
@@ -168,6 +239,16 @@ func menuRun(ctx context.Context, action string, paths []string) (string, error)
 			return "", err
 		}
 		notify("Copying...")
+	}
+	if action == "delete" {
+		if yes, err := confirmDelete(paths); err != nil || !yes {
+			return "", err
+		}
+		where, err := deletePaths(paths)
+		if err != nil {
+			return "", err
+		}
+		return "Deleted. You can restore it from " + where + ".", nil
 	}
 	var freed, files int64
 	var links []string

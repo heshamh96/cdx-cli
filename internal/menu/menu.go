@@ -19,6 +19,7 @@ var Actions = []Action{
 	{"unkeep", "Stop keeping on this device"},
 	{"link", "Copy sharing link"},
 	{"copy", "Copy to another drive..."},
+	{"delete", "Delete from this device and the cloud..."},
 }
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }

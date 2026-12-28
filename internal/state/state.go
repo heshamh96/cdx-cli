@@ -114,7 +114,11 @@ func Update(fn func(*State) error) error {
 	if err := fn(s); err != nil {
 		return err
 	}
-	b, _ := json.MarshalIndent(s, "", "  ")
+	old, _ := os.ReadFile(stateFile())
+	b, err := encode(old, s)
+	if err != nil {
+		return err
+	}
 	tmp := stateFile() + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
