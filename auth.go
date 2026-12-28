@@ -128,6 +128,7 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 		fs.GetConfig(ctx).LogLevel = fs.LogLevelError // our own messages are enough
 		openBrowser := oauthutil.OpenURL
 		oauthutil.OpenURL = func(u string) error {
+			fmt.Fprintln(os.Stderr, "cdx can see, change and delete the files in this drive, so that they work as a folder. Files and sign-in go only between this computer and the cloud service, never to us. Privacy policy: https://cdx.meta-thinking.net/privacy.html")
 			if o.noBrowser {
 				fmt.Fprintln(os.Stderr, "Open this address in a browser on this computer:\n"+u)
 				return nil
