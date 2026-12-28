@@ -211,15 +211,20 @@ func newRoot() *cobra.Command {
 		if err := service.Autostart(n, false); err != nil {
 			return err
 		}
-		if st, err := state.Load(); err == nil {
-			if a, err := st.Get(n); err == nil {
-				if err := drive.Forget(a); err != nil {
-					return err
-				}
-			}
+		st, err := state.Load()
+		if err != nil {
+			return err
+		}
+		a, err := st.Get(n)
+		if err != nil {
+			return err
+		}
+		left, err := drive.Forget(a)
+		if err != nil {
+			return err
 		}
 		config.DeleteRemote(n)
-		err := state.Update(func(s *state.State) error {
+		err = state.Update(func(s *state.State) error {
 			for i, a := range s.Accounts {
 				if a.Name == n {
 					s.Accounts = append(s.Accounts[:i], s.Accounts[i+1:]...)
@@ -231,7 +236,11 @@ func newRoot() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return say(map[string]bool{"ok": true}, "Signed out of %s", n)
+		text := "Signed out of " + n
+		if left != "" {
+			text += "\nmacOS kept files that may not be online in " + left
+		}
+		return say(map[string]any{"ok": true, "left": left}, "%s", text)
 	}}
 
 	status := &cobra.Command{Use: "status [account]", Aliases: []string{"accounts"}, Short: "Show accounts, space and activity", Args: cobra.MaximumNArgs(1), RunE: func(_ *cobra.Command, args []string) error {

@@ -99,7 +99,7 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 			o.id, o.secret = p.id, p.secret
 		}
 		if o.id == "" {
-			return nil, errors.New("this build has no built-in sign-in keys; pass --client-id and --client-secret (see docs/own-keys.md)")
+			return nil, errors.New("this copy of cdx was made for testing and can't sign in; install a released version, or use your own keys with --client-id and --client-secret (see docs/own-keys.md)")
 		}
 		params := rc.Params{"client_id": o.id, "client_secret": o.secret, "config_template": signInPage}
 		opt := config.UpdateRemoteOpt{NoOutput: true}

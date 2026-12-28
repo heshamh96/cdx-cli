@@ -90,19 +90,42 @@ func runHelper(helper string, args ...string) (string, error) {
 }
 
 // Forget removes a drive from Finder's Locations after signing out.
-func Forget(a *state.Account) error {
-	if a.Native == "" {
-		return nil
+func Forget(a *state.Account) (left string, err error) {
+	h := Helper()
+	if a.Native == "" && h == "" {
+		return "", nil
 	}
 	if fi, err := os.Lstat(a.Mountpoint); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		_ = os.Remove(a.Mountpoint)
 	}
 	_ = os.Remove(indexFile(a.Name))
-	if h := Helper(); h != "" {
-		_, err := runHelper(h, "remove", a.Name)
-		return err
+	// Also for a drive that never came up: macOS may know it all the same.
+	if h != "" {
+		if left, err = runHelper(h, "remove", a.Name); err != nil || !hasFiles(left) {
+			left = ""
+		}
+		return left, err
 	}
-	return nil
+	return "", nil
+}
+
+// hasFiles is needed because macOS also hands back empty folders.
+func hasFiles(dir string) (found bool) {
+	if dir == "" {
+		return false
+	}
+	_ = filepath.WalkDir(dir, func(p string, e os.DirEntry, err error) error {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			found = true // could not look: say it
+			return filepath.SkipAll
+		}
+		if err == nil && !e.IsDir() && e.Name() != ".DS_Store" {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
 }
 
 func indexFile(name string) string { return filepath.Join(state.Home(), "index", name+".db") }
