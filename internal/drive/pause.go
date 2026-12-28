@@ -127,7 +127,7 @@ func (d *Drive) CheckPause() error {
 		go d.native.signal() // macOS tries again what was refused
 	}
 	d.releaseMoves()
-	d.Kick()
+	d.Check()
 	return nil
 }
 

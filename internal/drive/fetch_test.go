@@ -323,3 +323,25 @@ func TestFreeInterrupts(t *testing.T) {
 		t.Fatal(a.Kept)
 	}
 }
+
+// Resuming and "check now" ask the service at once, then every minute again.
+func TestLookNow(t *testing.T) {
+	n := &native{look: make(chan struct{}, 1)}
+	every := make(chan time.Duration)
+	go n.poll(t.Context(), every)
+	if first := <-every; first < 30*time.Second {
+		t.Fatal(first)
+	}
+	(&Drive{native: n, kick: make(chan struct{}, 1)}).Check()
+	select {
+	case soon := <-every:
+		if soon > time.Second {
+			t.Fatal(soon)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not look")
+	}
+	if again := <-every; again < 30*time.Second {
+		t.Fatal(again)
+	}
+}

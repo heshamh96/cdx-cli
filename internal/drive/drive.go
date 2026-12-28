@@ -642,6 +642,19 @@ func (d *Drive) deleteMounted(ctx context.Context, p string) error {
 	return nil
 }
 
+// Check looks for changes on both sides now, not at the next regular time.
+func (d *Drive) Check() {
+	if d.native != nil {
+		select {
+		case d.native.look <- struct{}{}:
+		default:
+		}
+	} else if d.vfs != nil {
+		d.vfs.FlushDirCache()
+	}
+	d.Kick()
+}
+
 // Refresh forgets cached folder listings after files were added online.
 // Refresh looks for changes online, at once if it is told where.
 func (d *Drive) Refresh(ctx context.Context, p string) {

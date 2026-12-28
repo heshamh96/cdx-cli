@@ -228,6 +228,7 @@ t_pause() {
   "$CDX" sync d 2>&1 | grep -q "cdx resume d" || fail "sync should say it is paused"
   # Everything waits.
   echo new > "$MNT/new"; echo 2 > "$L/2"; echo k > "$CLOUD/k/f"; "$CDX" keep d:k >/dev/null
+  "$CDX" ls d: >/dev/null; echo c > "$CLOUD/fromcloud"
   sleep 9
   [ ! -s "$CLOUD/new" ] || fail "UPLOADED DURING THE PAUSE"
   [ ! -e "$CLOUD/m/2" ] || fail "synced a folder during the pause"
@@ -239,6 +240,7 @@ t_pause() {
   [ "$(cat "$MNT/new")" = new ] || fail "LOST A NEW FILE"
   "$CDX" --json activity | grep -q '"paused":true,"pausedUntil":null' || fail "not in the activity: $("$CDX" --json activity)"
   "$CDX" resume >/dev/null || fail resume
+  wait_for 20 '"$CDX" ls d: | grep -q fromcloud' || fail "a new online file is not seen after the pause"
   wait_for 16 '[ "$(cat "$CLOUD/new")" = new ]'; wait_for 60 '[ -f "$CLOUD/m/2" ]'; wait_for 60 '[ "$(status_of k/f)" = local ]'
   "$CDX" status | grep -q paused && fail "still paused"
   # A pause with an end ends by itself, and moves wait for it.

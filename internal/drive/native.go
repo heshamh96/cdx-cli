@@ -40,6 +40,7 @@ type native struct {
 	helper string
 	path   string
 	idx    *index
+	look   chan struct{} // asks for a check of what changed online
 
 	mu      sync.Mutex
 	local   map[string]time.Time // files on this Mac: when they arrived
@@ -205,7 +206,7 @@ func (d *Drive) Attach(helper string, a *state.Account, label string) (ok bool, 
 	if err != nil {
 		return false, err
 	}
-	n := &native{d: d, helper: helper, idx: idx, local: map[string]time.Time{}, asked: map[string]time.Time{}, busy: map[string]int{}, stale: newQueue(), all: newQueue()}
+	n := &native{d: d, helper: helper, idx: idx, local: map[string]time.Time{}, asked: map[string]time.Time{}, busy: map[string]int{}, stale: newQueue(), all: newQueue(), look: make(chan struct{}, 1)}
 	if n.path, err = runHelper(helper, "add", a.Name, label); err != nil {
 		return false, errors.Join(err, idx.db.Close())
 	}
@@ -269,14 +270,34 @@ func (n *native) watch(ctx context.Context) {
 	go n.work(ctx, &n.all)
 	n.refreshAll()
 	if notify := n.d.fs.Features().ChangeNotify; notify != nil {
-		poll := make(chan time.Duration, 1)
-		poll <- time.Duration(vfscommon.Opt.PollInterval)
+		poll := make(chan time.Duration)
 		notify(ctx, func(p string, _ fs.EntryType) { n.changed(p) }, poll)
+		n.poll(ctx, poll)
 		return
 	}
 	for ctx.Err() == nil { // only the local test drive
 		time.Sleep(3 * time.Second)
 		n.refreshAll()
+	}
+}
+
+// poll asks what changed online every minute, and at once when look says so.
+func (n *native) poll(ctx context.Context, every chan<- time.Duration) {
+	set := func(t time.Duration) {
+		select {
+		case every <- t:
+		case <-ctx.Done():
+		}
+	}
+	for ctx.Err() == nil {
+		set(time.Duration(vfscommon.Opt.PollInterval))
+		select {
+		case <-n.look:
+		case <-ctx.Done():
+			return
+		}
+		set(300 * time.Millisecond) // the first question comes after this time
+		time.Sleep(500 * time.Millisecond)
 	}
 }
 
