@@ -730,8 +730,11 @@ func (d *Drive) download(ctx context.Context, p string) error {
 	if err != nil {
 		return end(0, err)
 	}
-	done, err := io.Copy(io.Discard, until{w, h})
-	err = end(done, errors.Join(err, h.Close()))
+	quiet := context.AfterFunc(w, func() { d.unblock(p) })
+	_, err = io.Copy(io.Discard, until{w, h})
+	quiet()
+	have := d.have(p)
+	err = end(have, errors.Join(err, h.Close()))
 	if err == error(errCancelled) || err == error(errPaused) {
 		return nil
 	}

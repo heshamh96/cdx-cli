@@ -11,6 +11,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/rclone/rclone/vfs/vfscache"
 	"github.com/rclone/rclone/vfs/vfscache/downloaders"
 
 	"github.com/heshamh96/cdx-cli/internal/state"
@@ -25,6 +26,7 @@ type fetches struct {
 
 type fetch struct {
 	path      string
+	size      int64
 	cancel    context.CancelFunc
 	auto      bool // only because it is kept
 	cancelled bool // by the user
@@ -51,10 +53,10 @@ func (d *Drive) fetching(ctx context.Context, p string, size int64, auto bool) (
 	delete(d.fetches.stopped, p)
 	delete(d.fetches.held, p)
 	mine, cancel := context.WithCancel(w)
-	f := &fetch{path: p, cancel: cancel, auto: auto}
+	f := &fetch{path: p, size: size, cancel: cancel, auto: auto}
 	d.fetches.live = append(d.fetches.live, f)
 	return mine, func(done int64, err error) error {
-		cut := w.Err() != nil && ctx.Err() == nil && d.Paused()
+		cut := d.Paused() // the pause may have ended ctx too, or only the connection
 		cancel()
 		over()
 		d.mu.Lock()
@@ -170,6 +172,16 @@ func (d *Drive) Cancel(p string) error {
 
 // describeFetches adds what is known about downloads to a report.
 func (d *Drive) describeFetches(a *Activity) {
+	if d.native == nil { // rclone shows a file only once data arrives
+		d.mu.Lock()
+		live := slices.Clone(d.fetches.live)
+		d.mu.Unlock()
+		for _, f := range live {
+			if !slices.ContainsFunc(a.Transfers, func(o Transfer) bool { return o.Direction == "down" && o.Path == f.path }) {
+				a.Transfers = append(a.Transfers, Transfer{Path: f.path, Direction: "down", Size: f.size, Done: d.have(f.path)})
+			}
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for i, t := range a.Transfers {
@@ -190,15 +202,84 @@ func (d *Drive) stopReading(p string) (found bool) {
 		if t.Direction != "down" || !t.Cancelable || !state.Under(t.Path, p) || d.isFetching(t.Path) {
 			continue
 		}
-		item := d.cache.Item(t.Path)
-		mu := (*sync.Mutex)(unsafe.Pointer(reflect.ValueOf(item).Elem().FieldByName("mu").UnsafeAddr()))
-		mu.Lock()
-		dls, ok := peek[*downloaders.Downloaders](item, "downloaders")
-		mu.Unlock()
-		if ok && dls != nil {
-			_ = dls.Close(errCancelled)
-			found = true
-		}
+		found = d.endReading(t.Path, errCancelled) || found
 	}
 	return found
+}
+
+// inItem looks into rclone's record of a cached file, under its lock.
+func (d *Drive) inItem(p string, look func(*vfscache.Item)) {
+	item := d.cache.Item(p)
+	mu := (*sync.Mutex)(unsafe.Pointer(reflect.ValueOf(item).Elem().FieldByName("mu").UnsafeAddr()))
+	mu.Lock()
+	defer mu.Unlock()
+	look(item)
+}
+
+// endReading makes everybody who waits for more of a file get err. While an
+// app still has the file open, it gets no more of it.
+func (d *Drive) endReading(p string, err error) bool {
+	var dls *downloaders.Downloaders
+	d.inItem(p, func(i *vfscache.Item) { dls, _ = peek[*downloaders.Downloaders](i, "downloaders") })
+	if dls == nil {
+		return false
+	}
+	_ = dls.Close(err)
+	// rclone would use them again when the file is opened again soon, though
+	// closed ones only fail. Without any it makes new ones.
+	renew := func(now bool) (over bool) {
+		d.inItem(p, func(i *vfscache.Item) {
+			opens, known := peek[int](i, "opens")
+			at := (**downloaders.Downloaders)(unsafe.Pointer(reflect.ValueOf(i).Elem().FieldByName("downloaders").UnsafeAddr()))
+			if over = *at != dls; !over && (now || !known || opens == 0) {
+				*at, over = nil, true
+			}
+		})
+		return over
+	}
+	if !renew(d.Paused()) { // nothing is sent in a pause anyway
+		go func() {
+			for i := 0; i < 100 && !renew(false); i++ {
+				time.Sleep(100 * time.Millisecond)
+			}
+			renew(true)
+		}()
+	}
+	return true
+}
+
+// have says how much of a file is on this device, while it is being read.
+func (d *Drive) have(p string) (n int64) {
+	d.inItem(p, func(i *vfscache.Item) {
+		if info, ok := peek[vfscache.Info](i, "info"); ok {
+			n = info.Rs.Size()
+		}
+	})
+	return n
+}
+
+// unblock ends a kept file's download that waits inside rclone, which would
+// go on trying for a while after a pause or a cancel.
+func (d *Drive) unblock(p string) {
+	d.mu.Lock()
+	_, cancelled := d.fetches.stopped[p]
+	d.mu.Unlock()
+	if cancelled {
+		d.endReading(p, errCancelled)
+	} else if d.Paused() {
+		d.endReading(p, errPaused)
+	}
+}
+
+// halted tells whether a transfer ended because of a pause or a cancel.
+func halted(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, e := range []error{errPaused, errCancelled} {
+		if errors.Is(err, e) || strings.Contains(err.Error(), e.Error()) {
+			return true
+		}
+	}
+	return false
 }

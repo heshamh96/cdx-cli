@@ -141,7 +141,9 @@ func (d *Drive) Activity() *Activity {
 			t.Done, _ = p["bytes"].(int64)
 			dst, _ := p["dstFs"].(string)
 			t.Direction = direction(dst)
-			t.Cancelable = dst == "" && d.native == nil // an app reads it
+			if t.Cancelable = dst == "" && d.native == nil; t.Cancelable { // an app reads it
+				t.Done = min(max(t.Done, d.have(t.Path)), t.Size) // with what came earlier
+			}
 			a.Transfers = append(a.Transfers, t)
 		}
 	}
@@ -151,8 +153,13 @@ func (d *Drive) Activity() *Activity {
 	a.Transfers = append(a.Transfers, moved...)
 	d.describeFetches(a)
 	for _, s := range stats.Transferred() {
-		if s.Checked || s.What != "transferring" || errors.Is(s.Error, context.Canceled) {
+		if s.Checked || s.What != "transferring" || errors.Is(s.Error, context.Canceled) || halted(s.Error) {
 			continue
+		}
+		if s.DstFs == "" && d.native == nil && s.Error == nil && s.Bytes < s.Size {
+			if m := d.meta(s.Name); m == nil || m.present() < m.Size {
+				continue // only a part of it was read, or it was cancelled
+			}
 		}
 		t := Transfer{Path: s.Name, Direction: direction(s.DstFs), Size: s.Size, Done: s.Bytes, Ended: s.CompletedAt}
 		if s.Error != nil {

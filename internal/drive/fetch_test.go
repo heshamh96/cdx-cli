@@ -345,3 +345,25 @@ func TestLookNow(t *testing.T) {
 		t.Fatal(again)
 	}
 }
+
+// A pause breaks the connection, which may be noticed before the pause itself.
+func TestFetchBroken(t *testing.T) {
+	m := newMac(t)
+	put(t, filepath.Join(m.cloud, "a"), "123456")
+	w, over, _ := m.d.unpaused(t.Context()) // as in Run
+	defer over()
+	_, end, err := m.d.fetching(w, "a", 6, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.d.setHold(true)
+	defer m.d.setHold(false)
+	<-w.Done()
+	if err := end(3, os.ErrInvalid); err != error(errPaused) {
+		t.Fatal(err)
+	}
+	a := m.d.Activity()
+	if len(a.Transfers) != 1 || !a.Transfers[0].Paused || a.Transfers[0].Done != 3 {
+		t.Fatal(a.Transfers)
+	}
+}
