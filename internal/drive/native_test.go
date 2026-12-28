@@ -40,6 +40,15 @@ func newMac(t *testing.T) *fakeMac {
 	if err := state.Update(func(s *state.State) error { s.Accounts = append(s.Accounts, a); return nil }); err != nil {
 		t.Fatal(err)
 	}
+	// Helpers that still run write here until it is gone.
+	t.Cleanup(func() {
+		for range 100 {
+			if os.RemoveAll(home) == nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
 	m.start(a)
 	return m
 }

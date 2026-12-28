@@ -91,9 +91,12 @@ func runHelper(helper string, args ...string) (string, error) {
 
 // Forget removes a drive from Finder's Locations after signing out.
 func Forget(a *state.Account) (left string, err error) {
+	if left, err = dropCache(a); err != nil {
+		return "", err
+	}
 	h := Helper()
 	if a.Native == "" && h == "" {
-		return "", nil
+		return left, nil
 	}
 	if fi, err := os.Lstat(a.Mountpoint); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		_ = os.Remove(a.Mountpoint)
@@ -101,12 +104,35 @@ func Forget(a *state.Account) (left string, err error) {
 	_ = os.Remove(indexFile(a.Name))
 	// Also for a drive that never came up: macOS may know it all the same.
 	if h != "" {
-		if left, err = runHelper(h, "remove", a.Name); err != nil || !hasFiles(left) {
-			left = ""
+		at, err := runHelper(h, "remove", a.Name)
+		if err == nil && hasFiles(at) {
+			left = at
 		}
 		return left, err
 	}
-	return "", nil
+	return left, nil
+}
+
+// dropCache removes the copies of a mounted drive that has stopped. If some
+// were never uploaded it keeps them all, and says where they are.
+func dropCache(a *state.Account) (left string, err error) {
+	root, name := state.CacheDir(), a.Name
+	if a.Provider == "local" { // the made-up drives of tests
+		name = filepath.Join("local", a.Root)
+	}
+	files := filepath.Join(root, "vfs", name)
+	_ = filepath.WalkDir(filepath.Join(root, "vfsMeta", name), func(p string, e os.DirEntry, err error) error {
+		if err == nil && !e.IsDir() {
+			if m := readMeta(p); m == nil || m.Dirty {
+				left = files
+			}
+		}
+		return nil
+	})
+	if left != "" {
+		return left, nil
+	}
+	return "", errors.Join(os.RemoveAll(files), os.RemoveAll(filepath.Join(root, "vfsMeta", name)), os.RemoveAll(filepath.Join(root, "mirrors", a.Name)))
 }
 
 // hasFiles is needed because macOS also hands back empty folders.

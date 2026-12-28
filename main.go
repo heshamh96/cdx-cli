@@ -240,7 +240,7 @@ func newRoot() *cobra.Command {
 		}
 		text := "Signed out of " + n
 		if left != "" {
-			text += "\nmacOS kept files that may not be online in " + left
+			text += "\nFiles that may not be online yet were kept in " + left
 		}
 		return say(map[string]any{"ok": true, "left": left}, "%s", text)
 	}}

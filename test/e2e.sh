@@ -115,6 +115,14 @@ t_delete() {
   "$CDX" mirror add d:m "$HOMEDIR/local" >/dev/null || fail mirror
   "$CDX" delete -y d:m 2>&1 | grep -q "stop syncing" || fail "deleted a synced folder"
 }
+t_logout() {
+  echo x > "$CLOUD/x"; start; cat "$MNT/x" >/dev/null; local v m; v=$(find "$CDX_HOME/cache/vfs" -name x); m=${v/\/vfs\//\/vfsMeta\/}; [ -f "$v" ] && [ -f "$m" ] || fail "no copy to start with"
+  "$CDX" down d >/dev/null; sed -i.bak 's/"Dirty": *false/"Dirty":true/' "$m"
+  "$CDX" logout d | grep -q "were kept" || fail "should say what it kept"; [ -f "$v" ] || fail "DELETED A FILE THAT WAS NEVER UPLOADED"
+  sed -i.bak 's/"Dirty": *true/"Dirty":false/' "$m"; rm -f "$m.bak"
+  "$CDX" login local --name d --root "$CLOUD" >/dev/null || fail login; "$CDX" logout d >/dev/null || fail logout
+  [ ! -e "$v" ] && [ ! -e "$m" ] || fail "copies stayed"; [ -f "$CLOUD/x" ] || fail "LOST THE ONLINE FILE"
+}
 t_mirror() {
   mkdir "$CLOUD/m"; echo a > "$CLOUD/m/a"; start; L="$HOMEDIR/local"
   "$CDX" mirror add d:m "$L" >/dev/null || fail add
@@ -204,7 +212,7 @@ run() {
   trap '"$CDX" down d >/dev/null 2>&1' EXIT
   "t_$1"
 }
-tests=${TESTS:-"free open_file write keep rename limit restart versions delete mirror copy menu busy activity errors"}
+tests=${TESTS:-"free open_file write keep rename limit restart versions delete logout mirror copy menu busy activity errors"}
 case $tests in *versions*) command -v go >/dev/null && for v in 0.1.0 0.2.0; do (cd "$HERE/.." && CGO_ENABLED=0 go build -ldflags "-X main.version=$v" -o "$BASE/cdx-$v" .) || exit 1; done ;; esac
 for t in $tests; do ( run "$t" ) > "$BASE/$t.log" 2>&1 & eval "p_$t=$!"; done
 bad=0
