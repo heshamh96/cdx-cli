@@ -4,7 +4,8 @@
 # Usage: test/e2e.sh path/to/cdx
 set -u
 CDX=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
-export CDX CDX_DEV=1
+HERE=$(cd "$(dirname "$0")" && pwd)
+export CDX CDX_DEV=1 HERE
 BASE=$(mktemp -d "${TMPDIR:-/tmp}/cdxe.XXXX"); BASE=$(cd "$BASE" && pwd -P)
 
 fail() { echo "FAIL: $*"; exit 1; }
@@ -114,7 +115,7 @@ t_copy() {
   "$CDX" copy d:f typo:x 2>&1 | grep -q "no account" || fail "typo made a local folder"
 }
 t_menu() {
-  echo hi > "$CLOUD/it's a \"file\".txt"; start; cat "$MNT/"*.txt >/dev/null; sleep 6
+  echo hi > "$CLOUD/here"; echo hi > "$CLOUD/it's a \"file\".txt"; start; cat "$MNT/"*.txt >/dev/null; sleep 6
   "$CDX" menu status | grep -q "are on" || fail "sign-in should add the menu"
   if [ "$(uname)" = Darwin ]; then
     for w in "$HOME/Library/Services/"*.workflow/Contents/*; do plutil -lint "$w" >/dev/null || fail "bad $w"; done
@@ -126,6 +127,12 @@ t_menu() {
     [ -s "$HOME/.local/share/icons/hicolor/scalable/emblems/emblem-cdx-online.svg" ] || fail "marker icons"
     for m in nautilus nemo caja; do python3 -m py_compile "$HOME/.local/share/$m-python/extensions/cdx_markers.py" || fail "$m markers"; done
     rm -r "$HOME/.local/share/"*-python/extensions/__pycache__
+    if python3 -c "import gi" 2>/dev/null; then
+      cat "$MNT/here" >/dev/null; wait_for 20 '[ "$(status_of here)" = local ]'
+      for m in nautilus nemo caja; do
+        python3 "$HERE/markers.py" "$HOME/.local/share/$m-python/extensions/cdx_markers.py" "$MNT" "here=local" "it's a \"file\".txt=online" || fail "$m marks"
+      done
+    else echo "note  no python3-gi: marks not checked"; fi
   fi
   "$CDX" menu off | grep -q "are off" || fail off
   [ -z "$(find "$HOME/Library/Services" "$HOME/.local/share" "$HOME/.config/caja" -name "*cdx*" 2>/dev/null)" ] || fail "menu left files behind"

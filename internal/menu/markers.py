@@ -1,7 +1,7 @@
 # Marks files and folders in cdx drives: a check if on this device, a cloud if not.
-import http.client, json, os, socket, threading, time
+import json, os
 from urllib.parse import quote
-from gi.repository import GLib, GObject, @FM@
+from gi.repository import Gio, GLib, GObject, @FM@
 
 HOME = os.path.expanduser("~/.config/cdx")
 
@@ -14,27 +14,34 @@ def accounts():
         return []
 
 
-class Socket(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__("cdx", timeout=10)
-        self.path = path
+def listing(name, folder, done):
+    """Gives done the marks of everything in a folder, by file name."""
+    # No threads: file managers never let a Python thread run.
+    client = Gio.SocketClient()
+    client.set_timeout(10)
+    body = Gio.MemoryOutputStream.new_resizable()
 
-    def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(self.path)
+    def connected(client, result):
+        try:
+            conn = client.connect_finish(result)
+            request = "GET /ls?path=" + quote(folder) + " HTTP/1.0\r\nHost: cdx\r\n\r\n"
+            conn.get_output_stream().write_all(request.encode(), None)
+        except GLib.Error:
+            return done({})
+        flags = Gio.OutputStreamSpliceFlags.CLOSE_SOURCE | Gio.OutputStreamSpliceFlags.CLOSE_TARGET
+        body.splice_async(conn.get_input_stream(), flags, GLib.PRIORITY_DEFAULT, None, received, conn)
 
+    def received(body, result, conn):
+        try:
+            body.splice_finish(result)
+            head, _, text = body.steal_as_bytes().get_data().partition(b"\r\n\r\n")
+            entries = json.loads(text) if head.split()[1:2] == [b"200"] else None
+            marks = {os.path.basename(e["path"]): "local" if e["status"] in ("local", "uploading") else "online" for e in entries or []}
+        except (GLib.Error, ValueError, KeyError, TypeError):
+            marks = {}
+        done(marks)
 
-def listing(name, folder):
-    """Marks of everything in a folder, by file name."""
-    c = Socket(HOME + "/run/" + name + ".sock")
-    try:
-        c.request("GET", "/ls?path=" + quote(folder))
-        r = c.getresponse()
-        entries = json.loads(r.read()) if r.status == 200 else None
-    finally:
-        c.close()
-    return {os.path.basename(e["path"]): "local" if e["status"] in ("local", "uploading") else "online" for e in entries or []}
+    client.connect_async(Gio.UnixSocketAddress.new(HOME + "/run/" + name + ".sock"), None, connected)
 
 
 class CdxMarkers(GObject.GObject, @FM@.InfoProvider):
@@ -42,8 +49,8 @@ class CdxMarkers(GObject.GObject, @FM@.InfoProvider):
         super().__init__()
         self.folders = {}  # (account, folder) -> marks
         self.shown = {}  # (account, folder) -> {file name: file}
-        self.wake = threading.Event()
-        threading.Thread(target=self.watch, daemon=True).start()
+        self.asked = set()  # folders waiting for an answer
+        GLib.timeout_add_seconds(4, self.refresh)
 
     def update_file_info(self, file):
         # Only what is known already: file managers wait for this.
@@ -54,25 +61,24 @@ class CdxMarkers(GObject.GObject, @FM@.InfoProvider):
                 key = (name, folder)
                 self.shown.setdefault(key, {})[base] = file
                 if key not in self.folders:
-                    self.wake.set()
+                    self.ask(key)
                 mark = self.folders.get(key, {}).get(base)
                 if mark:
                     file.add_emblem("cdx-" + mark)
                 break
 
-    def watch(self):
-        while True:
-            self.wake.wait(4)
-            self.wake.clear()
-            time.sleep(0.2)  # a folder asks for its files one by one
-            for key in list(self.shown):
-                try:
-                    marks = listing(*key)
-                except (OSError, ValueError, KeyError, http.client.HTTPException):
-                    marks = {}
-                GLib.idle_add(self.apply, key, marks)
+    def ask(self, key):
+        if key not in self.asked:
+            self.asked.add(key)
+            listing(*key, lambda marks: self.apply(key, marks))
+
+    def refresh(self):
+        for key in list(self.shown):
+            self.ask(key)
+        return True
 
     def apply(self, key, marks):
+        self.asked.discard(key)
         old = self.folders.get(key, {})
         self.folders[key] = marks
         files = self.shown.get(key, {})
@@ -84,4 +90,3 @@ class CdxMarkers(GObject.GObject, @FM@.InfoProvider):
         if not files:
             self.shown.pop(key, None)
             self.folders.pop(key, None)
-        return False
