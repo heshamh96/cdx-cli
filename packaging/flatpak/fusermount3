@@ -1,7 +1,9 @@
 #!/bin/sh
 # A sandbox cannot mount, so ask the host's fusermount3. It returns the open
 # FUSE device over the socket whose number is in _FUSE_COMMFD.
+# NixOS keeps the program outside the usual folders.
+find='PATH=$PATH:/run/wrappers/bin:/usr/bin:/bin; exec fusermount3 "$@"'
 if [ -n "$_FUSE_COMMFD" ]; then
-  exec flatpak-spawn --host --forward-fd="$_FUSE_COMMFD" --env=_FUSE_COMMFD="$_FUSE_COMMFD" fusermount3 "$@"
+  exec flatpak-spawn --host --forward-fd="$_FUSE_COMMFD" --env=_FUSE_COMMFD="$_FUSE_COMMFD" /bin/sh -c "$find" fusermount3 "$@"
 fi
-exec flatpak-spawn --host fusermount3 "$@"
+exec flatpak-spawn --host /bin/sh -c "$find" fusermount3 "$@"

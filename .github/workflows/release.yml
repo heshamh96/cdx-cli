@@ -92,6 +92,11 @@ jobs:
           flatpak install --user -y --noninteractive --from try/cdx.flatpakref
           flatpak run net.meta_thinking.cdx --version | grep -F "${{ inputs.version }}"
           flatpak remotes --user -d | grep -v flathub
+          # The way Nix and others do it: the address first, then the app by its ID.
+          flatpak remote-add --user by-hand try/cloud-drive-x.flatpakrepo
+          flatpak install --user -y --noninteractive by-hand net.meta_thinking.CloudDriveX 2>&1 | tee log
+          if grep -i "end-of-life" log; then exit 1; fi
+          flatpak run --command=cdx net.meta_thinking.CloudDriveX --version | grep -F "${{ inputs.version }}"
           flatpak remote-ls --user --columns=application,arch "$(flatpak remotes --user --columns=name | grep -v flathub)" | grep CloudDriveX
       - uses: actions/upload-pages-artifact@v4
         with: {path: site}

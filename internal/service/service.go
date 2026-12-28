@@ -78,6 +78,9 @@ func Serve(name string) error {
 	go func() { d.Run(ctx); close(ran) }()
 	gone := make(chan error, 1)
 	go func() { gone <- d.Wait() }()
+	if exe, err := os.Executable(); err == nil && strings.Contains(exe, ".app/Contents/") {
+		go whenGone(ctx, exe, 10*time.Second, 12, stop)
+	}
 	select {
 	case <-ctx.Done():
 		err = d.Unmount()
@@ -91,6 +94,27 @@ func Serve(name string) error {
 	}
 	_ = srv.Close()
 	return err
+}
+
+// whenGone calls stop once a file has been missing for a number of looks in a
+// row. People delete a Mac app by dragging it to the Trash, which must also end
+// its drives; an update replaces the app within moments, and must not.
+func whenGone(ctx context.Context, file string, every time.Duration, looks int, stop func()) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for missing := 0; missing < looks; {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if _, err := os.Stat(file); errors.Is(err, os.ErrNotExist) {
+			missing++
+		} else {
+			missing = 0
+		}
+	}
+	stop()
 }
 
 // menuAction runs a right-click action. Apple's sandbox does not let the
