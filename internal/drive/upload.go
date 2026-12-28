@@ -351,6 +351,10 @@ func (d *devUpload) begin(_ context.Context, dir, leaf, _ string, _ int64, mod t
 	if err := os.MkdirAll(filepath.Dir(part), 0o755); err != nil {
 		return "", err
 	}
+	// Like OneDrive, it shows an empty file until the upload is finished.
+	if f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL, 0o644); err == nil {
+		_ = f.Close()
+	}
 	return part + "\n" + p + "\n" + strconv.FormatInt(mod.UnixNano(), 10), os.WriteFile(part, nil, 0o644)
 }
 
@@ -414,6 +418,9 @@ func (d *devUpload) position(_ context.Context, addr string, _ int64) (int64, *s
 }
 
 func (d *devUpload) abandon(_ context.Context, addr string) {
-	part, _, _ := strings.Cut(addr, "\n")
-	_ = os.Remove(part)
+	a := strings.Split(addr, "\n")
+	_ = os.Remove(a[0])
+	if fi, err := os.Stat(a[1]); err == nil && fi.Size() == 0 {
+		_ = os.Remove(a[1])
+	}
 }

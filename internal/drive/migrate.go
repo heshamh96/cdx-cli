@@ -179,6 +179,7 @@ type part struct {
 	Addr  string `json:"a"`
 	At    int64  `json:"n"`
 	Sums  []byte `json:"h"`
+	Old   bool   `json:"o"` // it replaces a file that was there before
 }
 
 var (
@@ -866,7 +867,15 @@ func (m *move) bring(ctx context.Context, f moving) (*done, error) {
 	}
 	leaf := path.Base(f.to)
 	var old fs.Object
-	if e, ok := dir.names[m.key(leaf)]; ok {
+	e, there := dir.names[m.key(leaf)]
+	if o, ok := e.(fs.Object); ok && o.Size() == 0 && f.o.Size() > 0 {
+		// OneDrive shows an empty file while an upload is not finished. That is ours.
+		if p := m.loadPart(f); p.Addr != "" && !p.Old {
+			there = false
+		}
+	}
+	if there {
+		var ok bool
 		if old, ok = e.(fs.Object); !ok {
 			return nil, final{"a folder with this name is already there"}
 		}
@@ -1041,7 +1050,7 @@ func (m *move) blocks(ctx context.Context, f moving, x *tracked, dir *folder, le
 			}
 		}
 		if p.Addr == "" {
-			p.At, p.Sums = 0, empty
+			p.At, p.Sums, p.Old = 0, empty, old != nil
 			id := ""
 			if old != nil {
 				id = objectID(old)
