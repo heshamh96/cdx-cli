@@ -8,6 +8,6 @@
 
 ## Microsoft
 1. In [Microsoft Entra](https://entra.microsoft.com), register an app that allows personal and work accounts.
-2. Add a **Web** redirect address: `http://localhost:53682/`
-3. Under API permissions add the delegated Microsoft Graph permissions `User.Read`, `Files.Read`, `Files.ReadWrite`, `Files.Read.All`, `Files.ReadWrite.All`, `Sites.Read.All` and `offline_access`.
-4. Create a client secret, then `cdx login onedrive --client-id ID --client-secret SECRET`
+2. Under Authentication, add the platform **Mobile and desktop applications** with the address `http://localhost`, and allow public client flows. No client secret is needed.
+3. Under API permissions add these delegated Microsoft Graph permissions: `User.Read`, `Files.Read`, `Files.ReadWrite`, `Files.Read.All`, `Files.ReadWrite.All`, `Sites.Read.All` and `offline_access`.
+4. `cdx login onedrive --client-id ID`
