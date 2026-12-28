@@ -102,6 +102,19 @@ func handler(d *drive.Drive, stop func()) http.Handler {
 		u, err := d.Link(r.Context(), p)
 		return map[string]string{"url": u}, err
 	})
+	// Sandboxed file manager extensions can't start cdx themselves.
+	on("POST /menu", func(r *http.Request, action string) (any, error) {
+		exe, err := os.Executable()
+		if err != nil {
+			return nil, err
+		}
+		c := exec.Command(exe, append([]string{"menu", "run", action, "--"}, r.URL.Query()["file"]...)...)
+		if err := c.Start(); err != nil {
+			return nil, err
+		}
+		go c.Wait()
+		return ok, nil
+	})
 	on("POST /stop", func(*http.Request, string) (any, error) {
 		time.AfterFunc(100*time.Millisecond, stop)
 		return ok, nil
@@ -339,9 +352,39 @@ func ignoreMissing(err error) error {
 	return err
 }
 
-// bookmark shows the drive in the sidebar of GTK file managers.
+// finderSidebar adds or removes a folder in Finder's sidebar.
+const finderSidebar = `ObjC.import("Foundation"); ObjC.import("CoreServices");
+ObjC.bindFunction("LSSharedFileListCreate", ["void*", ["void*", "void*", "void*"]]);
+ObjC.bindFunction("LSSharedFileListCopySnapshot", ["id", ["void*", "void*"]]);
+ObjC.bindFunction("LSSharedFileListItemCopyResolvedURL", ["id", ["id", "unsigned int", "void*"]]);
+ObjC.bindFunction("LSSharedFileListItemRemove", ["int", ["void*", "id"]]);
+ObjC.bindFunction("LSSharedFileListInsertItemURL", ["void*", ["void*", "void*", "void*", "void*", "id", "void*", "void*"]]);
+function run(argv) {
+  const list = $.LSSharedFileListCreate(null, $.kLSSharedFileListFavoriteItems, null);
+  const items = $.LSSharedFileListCopySnapshot(list, null);
+  let found = false;
+  for (let i = 0; i < items.count; i++) {
+    const item = items.objectAtIndex(i);
+    const url = $.LSSharedFileListItemCopyResolvedURL(item, 3, null); // no prompts, no mounting
+    if (url.isNil() || ObjC.unwrap(url.path) !== argv[1]) continue;
+    if (argv[0] === "on") found = true; else $.LSSharedFileListItemRemove(list, item);
+  }
+  if (argv[0] === "on" && !found)
+    $.LSSharedFileListInsertItemURL(list, $.kLSSharedFileListItemLast, null, null, $.NSURL.fileURLWithPathIsDirectory(argv[1], true), null, null);
+}`
+
+// bookmark shows the drive in the sidebar of the file manager.
 func bookmark(a *state.Account, on bool) {
-	if runtime.GOOS != "linux" {
+	if runtime.GOOS == "darwin" {
+		if os.Getenv("CDX_DEV") != "" {
+			return // tests must not touch the real sidebar
+		}
+		word := map[bool]string{true: "on", false: "off"}[on]
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if out, err := exec.CommandContext(ctx, "osascript", "-l", "JavaScript", "-e", finderSidebar, word, a.Mountpoint).CombinedOutput(); err != nil {
+			fmt.Fprintf(os.Stderr, "sidebar: %v %s\n", err, out)
+		}
 		return
 	}
 	h, err := os.UserHomeDir()

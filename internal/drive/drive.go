@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -28,8 +29,9 @@ import (
 )
 
 const (
-	forever   = 100 * 365 * 24 * time.Hour
-	graceWait = 8 * time.Second // rclone holds a closed file open for 5s
+	forever     = 100 * 365 * 24 * time.Hour
+	missingWait = time.Minute
+	graceWait   = 8 * time.Second // rclone holds a closed file open for 5s
 )
 
 type Drive struct {
@@ -40,6 +42,7 @@ type Drive struct {
 	mnt     *mountlib.MountPoint
 	keepMu  sync.Mutex
 	kick    chan struct{}
+	missing map[string]time.Time // kept paths that are gone; guarded by keepMu
 	mu      sync.Mutex
 	lastErr string
 	busy    string
@@ -50,7 +53,7 @@ type Entry struct {
 	Dir     bool      `json:"dir"`
 	Size    int64     `json:"size"`
 	ModTime time.Time `json:"modTime"`
-	Status  string    `json:"status"` // online, partial, local, uploading, folder
+	Status  string    `json:"status"` // online, partial, local, uploading
 	Kept    bool      `json:"kept"`
 }
 
@@ -124,7 +127,54 @@ func Open(ctx context.Context, a *state.Account) (*Drive, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Drive{Name: a.Name, fs: f, kick: make(chan struct{}, 1)}, nil
+	d := &Drive{Name: a.Name, fs: f, kick: make(chan struct{}, 1), missing: map[string]time.Time{}}
+	d.followRenames()
+	return d, nil
+}
+
+// followRenames keeps "always keep" marks on files that are renamed or moved.
+func (d *Drive) followRenames() {
+	ft := d.fs.Features()
+	if move := ft.Move; move != nil {
+		ft.Move = func(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+			from := src.Remote()
+			o, err := move(ctx, src, remote)
+			if err == nil {
+				d.renamed(from, remote)
+			}
+			return o, err
+		}
+	}
+	if move := ft.DirMove; move != nil {
+		ft.DirMove = func(ctx context.Context, src fs.Fs, from, to string) error {
+			err := move(ctx, src, from, to)
+			if err == nil {
+				d.renamed(from, to)
+			}
+			return err
+		}
+	}
+}
+
+// renamed also leaves the old mark for now: some editors save by renaming the
+// original away and writing a new file in its place. maintain drops it later.
+func (d *Drive) renamed(from, to string) {
+	a, err := d.account()
+	if err != nil || !slices.ContainsFunc(a.Kept, func(k string) bool { return state.Under(k, from) }) {
+		return
+	}
+	err = state.UpdateAccount(d.Name, func(a *state.Account) error {
+		for _, k := range slices.Clone(a.Kept) {
+			if n := to + strings.TrimPrefix(k, from); state.Under(k, from) && !a.IsKept(n) {
+				a.Kept = append(a.Kept, n)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		fs.Errorf(nil, "cdx: %v", err)
+	}
+	d.Kick()
 }
 
 func (d *Drive) attach(v *vfs.VFS) (err error) {
@@ -156,6 +206,10 @@ func (d *Drive) Mount(mountpoint, label string) error {
 	}
 	mo, vo := mountlib.Opt, vfsOptions()
 	mo.VolumeName, mo.DeviceName = label, "cdx-"+d.Name
+	if runtime.GOOS == "darwin" {
+		// Finder would list the server, "localhost". The sidebar gets the folder.
+		mo.ExtraOptions = append(slices.Clone(mo.ExtraOptions), "nobrowse")
+	}
 	d.mnt = mountlib.NewMountPoint(fn, mountpoint, d.fs, &mo, &vo)
 	if _, err := d.mnt.Mount(); err != nil {
 		return err
@@ -224,6 +278,22 @@ func (d *Drive) fileStatus(p string, size int64) string {
 	return "partial"
 }
 
+// dirStatus only looks at local copies, so it never lists folders online.
+func (d *Drive) dirStatus(p string, kept bool) string {
+	s := "online"
+	d.walkCache(p, func(_ string, m *meta) {
+		if m.Dirty {
+			s = "uploading"
+		} else if s == "online" && m.present() > 0 {
+			s = "partial"
+		}
+	})
+	if kept && s != "uploading" {
+		return "local"
+	}
+	return s
+}
+
 func (d *Drive) List(p string) ([]Entry, error) {
 	a, err := d.account()
 	if err != nil {
@@ -244,8 +314,10 @@ func (d *Drive) List(p string) ([]Entry, error) {
 	out := make([]Entry, 0, len(infos))
 	for _, i := range infos {
 		full := strings.TrimPrefix(path.Join(base, i.Name()), "./")
-		e := Entry{Path: full, Dir: i.IsDir(), ModTime: i.ModTime(), Status: "folder", Kept: a.IsKept(full)}
-		if !e.Dir {
+		e := Entry{Path: full, Dir: i.IsDir(), ModTime: i.ModTime(), Kept: a.IsKept(full)}
+		if e.Dir {
+			e.Status = d.dirStatus(full, e.Kept)
+		} else {
 			e.Size = i.Size()
 			e.Status = d.fileStatus(full, e.Size)
 		}
@@ -448,6 +520,17 @@ func (d *Drive) enforceLimit(a *state.Account) {
 	}
 }
 
+// dropMissing forgets the mark of a file that has been gone for a minute.
+func (d *Drive) dropMissing(k string) {
+	since, ok := d.missing[k]
+	if !ok {
+		d.missing[k] = time.Now()
+	} else if time.Since(since) > missingWait {
+		delete(d.missing, k)
+		_ = d.Unkeep(k)
+	}
+}
+
 func (d *Drive) maintain(ctx context.Context) error {
 	d.keepMu.Lock()
 	defer d.keepMu.Unlock()
@@ -457,7 +540,15 @@ func (d *Drive) maintain(ctx context.Context) error {
 	}
 	var errs []error
 	for _, k := range a.Kept {
-		if err := d.download(ctx, k); err != nil {
+		err := d.download(ctx, k)
+		if errors.Is(err, os.ErrNotExist) {
+			if _, err := d.vfs.Stat(k); errors.Is(err, os.ErrNotExist) {
+				d.dropMissing(k)
+				continue
+			}
+		}
+		delete(d.missing, k)
+		if err != nil {
 			errs = append(errs, fmt.Errorf("keeping %s: %w", k, err))
 		}
 	}

@@ -54,6 +54,15 @@ t_keep() {
   "$CDX" free d:k >/dev/null || fail "free kept folder"
   [ "$(status_of k | sort -u)" = online ] || fail "kept folder not freed"
 }
+t_rename() {
+  mkdir -p "$CLOUD/k/sub"; echo one > "$CLOUD/a"; echo two > "$CLOUD/k/sub/2"; start
+  "$CDX" keep d:a >/dev/null && "$CDX" keep d:k/sub >/dev/null || fail keep
+  wait_for 20 '[ "$(status_of a)" = local ]'
+  mv "$MNT/a" "$MNT/b"; "$CDX" ls d:b | grep -q kept || fail "rename lost the keep mark"
+  echo more >> "$MNT/b"; mv "$MNT/b" "$MNT/c"; "$CDX" ls d:c | grep -q kept || fail "edit and rename lost the keep mark"
+  mv "$MNT/k" "$MNT/z"; "$CDX" ls d:z/sub | grep -q kept || fail "folder rename lost the keep mark"
+  wait_for 40 'grep -q more "$CLOUD/c" 2>/dev/null'
+}
 t_limit() {
   for i in 1 2 3; do head -c 2000000 /dev/urandom > "$CLOUD/$i"; done; start
   "$CDX" keep d:1 >/dev/null; wait_for 20 '[ "$(status_of 1)" = local ]'
@@ -134,7 +143,7 @@ run() {
   trap '"$CDX" down d >/dev/null 2>&1' EXIT
   "t_$1"
 }
-tests=${TESTS:-"free open_file write keep limit restart mirror copy menu errors"}
+tests=${TESTS:-"free open_file write keep rename limit restart mirror copy menu errors"}
 for t in $tests; do ( run "$t" ) > "$BASE/$t.log" 2>&1 & eval "p_$t=$!"; done
 bad=0
 for t in $tests; do
