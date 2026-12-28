@@ -1,8 +1,10 @@
 package drive
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -249,7 +251,7 @@ func TestPausedTransport(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1.0/items/1/content":
 			http.Redirect(w, r, "/elsewhere", http.StatusFound)
-		case "/list":
+		case "/list", "/v1.0/items/1:/exports:":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte("{}"))
 		default:
@@ -263,10 +265,15 @@ func TestPausedTransport(t *testing.T) {
 	}))
 	defer srv.Close()
 	var on atomic.Bool
-	c := &http.Client{Transport: metered{http.DefaultTransport, &meter{}, on.Load}}
-	for _, u := range []string{"/files/1?alt=media", "/v1.0/items/1/content", "/files/1/export?mimeType=x"} {
+	// Every address leads to the server above.
+	direct := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	}}
+	c := &http.Client{Transport: metered{direct, &meter{}, on.Load}}
+	const google, onedrive = "http://www.googleapis.com", "http://graph.microsoft.com"
+	for _, u := range []string{google + "/files/1?alt=media", onedrive + "/v1.0/items/1/content", google + "/files/1/export?mimeType=x"} {
 		on.Store(false)
-		res, err := c.Get(srv.URL + u)
+		res, err := c.Get(u)
 		if err != nil {
 			t.Fatal(u, err)
 		}
@@ -278,15 +285,17 @@ func TestPausedTransport(t *testing.T) {
 			t.Fatal(u, "goes on in a pause:", err)
 		}
 		res.Body.Close()
-		if _, err := c.Get(srv.URL + u); !strings.Contains(fmt.Sprint(err), "paused") || fserrors.ShouldRetry(err) {
+		if _, err := c.Get(u); !strings.Contains(fmt.Sprint(err), "paused") || fserrors.ShouldRetry(err) {
 			t.Fatal(u, "begins in a pause:", err)
 		}
-		res, err = c.Get(srv.URL + "/list")
-		if err != nil {
-			t.Fatal("folders cannot be listed:", err)
-		}
-		if b, _ := io.ReadAll(res.Body); string(b) != "{}" {
-			t.Fatal("folders cannot be listed")
+		for _, u := range []string{google + "/list", onedrive + "/v1.0/items/1:/exports:"} {
+			res, err = c.Get(u)
+			if err != nil {
+				t.Fatal("folders cannot be listed:", err)
+			}
+			if b, _ := io.ReadAll(res.Body); string(b) != "{}" {
+				t.Fatal("folders cannot be listed")
+			}
 		}
 	}
 }
@@ -365,5 +374,76 @@ func TestFetchBroken(t *testing.T) {
 	a := m.d.Activity()
 	if len(a.Transfers) != 1 || !a.Transfers[0].Paused || a.Transfers[0].Done != 3 {
 		t.Fatal(a.Transfers)
+	}
+}
+
+// macOS says what is here when a drive starts, also deep in folders, and all of
+// it is freed with the folder around it.
+func TestFreeFolder(t *testing.T) {
+	m := newMac(t)
+	if err := os.MkdirAll(filepath.Join(m.cloud, "a", "b", "c"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	put(t, filepath.Join(m.cloud, "a", "1"), "1")
+	put(t, filepath.Join(m.cloud, "a", "b", "2"), "22")
+	put(t, filepath.Join(m.cloud, "a", "b", "c", "3"), "333")
+	put(t, filepath.Join(m.cloud, "a", "b", "c", "4"), "4444")
+	a := m.children(s(m.children("root")["a"]["id"]))
+	b := m.children(s(a["b"]["id"]))
+	c := m.children(s(b["c"]["id"]))
+	put(t, m.helper+".here", s(b["2"]["id"])+"\n"+s(c["3"]["id"])+"\n")
+	if err := m.d.native.askHere(); err != nil {
+		t.Fatal(err)
+	}
+	folder := func(want string) {
+		t.Helper()
+		if es, err := m.d.List(""); err != nil || es[0].Status != want {
+			t.Fatal(es, err)
+		}
+	}
+	folder("partial")
+	r, err := m.d.Free("a")
+	if err != nil || r.Freed != 5 || r.Files != 2 || len(r.Skipped) != 0 {
+		t.Fatal(r, err)
+	}
+	put(t, m.helper+".here", "")
+	folder("online")
+}
+
+// A file that is asked for once comes, survives a pause, and is not kept.
+func TestDownloadOnce(t *testing.T) {
+	m := newMac(t)
+	put(t, filepath.Join(m.cloud, "f"), "123")
+	id := s(m.children("root")["f"]["id"])
+	m.pause(true)
+	if err := m.d.Download("f"); err != nil {
+		t.Fatal(err)
+	}
+	es, err := m.d.List("f")
+	if err != nil || !es[0].Wanted || es[0].Kept {
+		t.Fatal(es, err)
+	}
+	if err := m.d.Cancel("f"); err != nil {
+		t.Fatal("a waiting download cannot be cancelled:", err)
+	}
+	if es, _ = m.d.List("f"); es[0].Wanted {
+		t.Fatal("still wanted")
+	}
+	if err := m.d.Download("f"); err != nil {
+		t.Fatal(err)
+	}
+	m.pause(false)
+	if err := m.d.tend(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if log, _ := os.ReadFile(m.helper + ".log"); !strings.Contains(string(log), "download d "+id) {
+		t.Fatal("did not ask for it:", string(log))
+	}
+	m.ok("GET", "/fp/contents", "", "id", id)
+	if err := m.d.tend(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if es, _ = m.d.List("f"); es[0].Wanted || es[0].Kept || es[0].Status != "local" {
+		t.Fatal(es)
 	}
 }

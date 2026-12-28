@@ -129,6 +129,7 @@ func handler(d *drive.Drive, stop func()) http.Handler {
 	on("POST /delete", func(r *http.Request, p string) (any, error) { return ok, d.Delete(r.Context(), p) })
 	on("POST /cancel", func(_ *http.Request, p string) (any, error) { return ok, d.Cancel(p) })
 	on("POST /keep", func(_ *http.Request, p string) (any, error) { return ok, d.Keep(p) })
+	on("POST /download", func(_ *http.Request, p string) (any, error) { return ok, d.Download(p) })
 	on("POST /unkeep", func(_ *http.Request, p string) (any, error) { return ok, d.Unkeep(p) })
 	on("POST /sync", func(*http.Request, string) (any, error) { d.Check(); return ok, nil })
 	on("POST /pause", func(*http.Request, string) (any, error) { return ok, d.CheckPause() })

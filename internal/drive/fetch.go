@@ -32,6 +32,9 @@ type fetch struct {
 	cancelled bool // by the user
 }
 
+// errTwice: another download of the same file is under way.
+var errTwice = &problem{Code: "busy", Msg: "already being downloaded"}
+
 var errCancelled = &problem{Code: "cancelled", Msg: "the download was cancelled"}
 
 // fetching announces a download. A pause ends it, and none begins in one.
@@ -151,8 +154,17 @@ func (d *Drive) isFetching(p string) bool {
 	return slices.ContainsFunc(d.fetches.live, func(f *fetch) bool { return f.path == p })
 }
 
+// isHeld tells whether a download of p waits for the end of a pause.
+func (d *Drive) isHeld(p string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, ok := d.fetches.held[p]
+	return ok
+}
+
 // Cancel stops the downloads under p. The files stay online and are no longer
-// kept on this device, or they would come back.
+// wanted on this device, or they would come back. What arrived already is left
+// for a while, so that asking again goes on there.
 func (d *Drive) Cancel(p string) error {
 	d.mu.Lock()
 	found := slices.ContainsFunc(d.fetches.live, func(f *fetch) bool { return state.Under(f.path, p) })
@@ -160,14 +172,24 @@ func (d *Drive) Cancel(p string) error {
 		found = found || state.Under(h, p)
 	}
 	d.mu.Unlock()
+	if a, err := d.account(); err == nil && a.IsFetched(p) {
+		found = true // still waiting for its turn
+	}
 	if d.native == nil {
 		found = d.stopReading(p) || found
 	}
 	if !found {
 		return errors.New("not being downloaded")
 	}
-	_, err := d.Free(p)
-	return err
+	done, touched, err := d.unwant(p)
+	if err != nil {
+		return err
+	}
+	done()
+	if d.native != nil {
+		d.native.touch(touched...)
+	}
+	return nil
 }
 
 // describeFetches adds what is known about downloads to a report.
@@ -276,7 +298,7 @@ func halted(err error) bool {
 	if err == nil {
 		return false
 	}
-	for _, e := range []error{errPaused, errCancelled} {
+	for _, e := range []error{errPaused, errCancelled, errTwice} {
 		if errors.Is(err, e) || strings.Contains(err.Error(), e.Error()) {
 			return true
 		}

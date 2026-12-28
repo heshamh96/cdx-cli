@@ -57,6 +57,7 @@ type Drive struct {
 	missing map[string]time.Time // kept paths that are gone; guarded by keepMu
 	mu      sync.Mutex
 	fetches fetches
+	running context.Context    // of Run
 	tending context.CancelFunc // interrupts the downloads of kept files
 	lastErr string
 	busy    string
@@ -69,6 +70,7 @@ type Entry struct {
 	ModTime time.Time `json:"modTime"`
 	Status  string    `json:"status"` // online, downloading, partial, local, uploading
 	Kept    bool      `json:"kept"`
+	Wanted  bool      `json:"wanted"` // to be downloaded once
 }
 
 type FreeResult struct {
@@ -180,13 +182,18 @@ func (d *Drive) followRenames() {
 func (d *Drive) renamed(from, to string) {
 	d.refile(from, to)
 	a, err := d.account()
-	if err != nil || !slices.ContainsFunc(a.Kept, func(k string) bool { return state.Under(k, from) }) {
+	if err != nil || !slices.ContainsFunc(slices.Concat(a.Kept, a.Fetch), func(k string) bool { return state.Under(k, from) }) {
 		return
 	}
 	err = state.UpdateAccount(d.Name, func(a *state.Account) error {
 		for _, k := range slices.Clone(a.Kept) {
 			if n := to + strings.TrimPrefix(k, from); state.Under(k, from) && !a.IsKept(n) {
 				a.Kept = append(a.Kept, n)
+			}
+		}
+		for _, k := range slices.Clone(a.Fetch) {
+			if n := to + strings.TrimPrefix(k, from); state.Under(k, from) && !a.IsWanted(n) {
+				a.Fetch = append(a.Fetch, n)
 			}
 		}
 		return nil
@@ -385,6 +392,7 @@ func (d *Drive) List(p string) ([]Entry, error) {
 	for _, i := range infos {
 		full := strings.TrimPrefix(path.Join(base, i.Name()), "./")
 		e := Entry{Path: full, Dir: i.IsDir(), ModTime: i.ModTime(), Kept: a.IsKept(full)}
+		e.Wanted = !e.Kept && a.IsFetched(full)
 		if e.Dir {
 			e.Status = d.dirStatus(full)
 		} else {
@@ -447,10 +455,12 @@ func (d *Drive) evict(p string, until time.Time) (bool, int64) {
 	}
 }
 
-// Free removes local copies under p. The online files are not touched.
-func (d *Drive) Free(p string) (*FreeResult, error) {
+// unwant ends the downloads under p and takes away what would start them
+// again. Until done is called, no kept file is looked after. touched are the
+// paths whose marks may have changed.
+func (d *Drive) unwant(p string) (done func(), touched []string, err error) {
 	if err := d.Exists(p); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Downloads of kept files may take hours. They step aside for this, and go
 	// on afterwards without the files under p.
@@ -460,24 +470,48 @@ func (d *Drive) Free(p string) (*FreeResult, error) {
 		d.tending()
 	}
 	d.mu.Unlock()
-	defer d.Kick()
 	d.keepMu.Lock()
-	defer d.keepMu.Unlock()
-	// Freeing always wins. If p is inside a kept folder, everything around it
-	// stays kept, so only p stops coming back.
-	var around []string
-	a, err := d.account()
-	if err != nil {
-		return nil, err
+	done = func() {
+		d.keepMu.Unlock()
+		d.Kick()
 	}
-	for _, k := range a.Kept {
-		if k == p || !state.Under(p, k) {
+	a, err := d.account()
+	if err == nil {
+		var kept, fetch, around, more []string
+		if kept, around, err = d.without(a.Kept, p); err == nil {
+			fetch, more, err = d.without(a.Fetch, p)
+		}
+		if err == nil {
+			touched = slices.Concat(a.Kept, around, more, []string{p})
+			err = state.UpdateAccount(d.Name, func(a *state.Account) error {
+				a.Kept, a.Fetch = kept, fetch
+				return nil
+			})
+		}
+	}
+	if err != nil {
+		done()
+		return nil, nil, err
+	}
+	return done, touched, nil
+}
+
+// without takes p out of a list. If p is inside a listed folder, everything
+// around it stays listed.
+func (d *Drive) without(list []string, p string) (left, around []string, err error) {
+	left = []string{}
+	for _, k := range list {
+		if state.Under(k, p) {
+			continue
+		}
+		if !state.Under(p, k) {
+			left = append(left, k)
 			continue
 		}
 		for dir := k; dir != p; {
 			es, err := d.List(dir)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			next := p
 			for _, e := range es {
@@ -490,22 +524,19 @@ func (d *Drive) Free(p string) (*FreeResult, error) {
 			dir = next
 		}
 	}
-	err = state.UpdateAccount(d.Name, func(a *state.Account) error {
-		left := []string{}
-		for _, k := range a.Kept {
-			if !state.Under(k, p) && !state.Under(p, k) {
-				left = append(left, k)
-			}
-		}
-		a.Kept = append(left, around...)
-		return nil
-	})
+	return append(left, around...), around, nil
+}
+
+// Free removes local copies under p. The online files are not touched.
+func (d *Drive) Free(p string) (*FreeResult, error) {
+	done, touched, err := d.unwant(p)
 	if err != nil {
 		return nil, err
 	}
+	defer done()
 	r := &FreeResult{Skipped: []string{}}
 	if d.native != nil {
-		d.native.touch(append(append(around, a.Kept...), p)...)
+		d.native.touch(touched...)
 		return r, d.native.free(p, r)
 	}
 	files := []string{}
@@ -545,6 +576,62 @@ func (d *Drive) Keep(p string) error {
 	}
 	d.Kick()
 	return err
+}
+
+// Download brings p to this device once. Unlike what is kept, it may be
+// removed again when space is needed. It goes on after a pause or a restart.
+func (d *Drive) Download(p string) error {
+	if err := d.Exists(p); err != nil {
+		return err
+	}
+	d.wanted(p)
+	err := state.UpdateAccount(d.Name, func(a *state.Account) error {
+		if !a.IsWanted(p) {
+			a.Fetch = append(slices.DeleteFunc(a.Fetch, func(k string) bool { return state.Under(k, p) }), p)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	d.begin(p)
+	return nil
+}
+
+// begin brings p here now, beside what is being downloaded already. If it
+// doesn't work out, maintain tries again.
+func (d *Drive) begin(p string) {
+	d.mu.Lock()
+	ctx := d.running
+	d.mu.Unlock()
+	if ctx == nil {
+		return
+	}
+	go func() {
+		defer d.Kick()
+		w, done, ok := d.unpaused(ctx)
+		if !ok {
+			return // maintain begins after the pause
+		}
+		defer done()
+		var err error
+		if d.native != nil {
+			err = d.native.bring(w, p)
+		} else {
+			err = d.download(w, p)
+		}
+		if err != nil && !halted(err) && w.Err() == nil {
+			fs.Errorf(nil, "cdx: downloading %s: %v", p, err)
+		}
+	}()
+}
+
+// fetched forgets a request for a download that is complete.
+func (d *Drive) fetched(p string) error {
+	return state.UpdateAccount(d.Name, func(a *state.Account) error {
+		a.Fetch = slices.DeleteFunc(a.Fetch, func(k string) bool { return k == p })
+		return nil
+	})
 }
 
 func (d *Drive) Unkeep(p string) error {
@@ -607,6 +694,7 @@ func (d *Drive) Delete(ctx context.Context, p string) error {
 			}
 		}
 		a.Kept = left
+		a.Fetch = slices.DeleteFunc(a.Fetch, func(k string) bool { return state.Under(k, p) })
 		return nil
 	})
 }
@@ -718,13 +806,16 @@ func (d *Drive) download(ctx context.Context, p string) error {
 		}
 	}
 	// It may have been freed or unkept while a large folder was downloading.
-	if a, err := d.account(); err != nil || !a.IsKept(p) {
+	if a, err := d.account(); err != nil || !a.IsWanted(p) {
 		return err
 	}
 	d.set("Downloading "+p, nil)
+	if d.isFetching(p) {
+		return errTwice
+	}
 	w, end, err := d.fetching(ctx, p, n.Size(), true)
 	if err != nil {
-		return nil // paused or cancelled just now
+		return err // paused, cancelled or on its way already
 	}
 	h, err := d.vfs.OpenFile(p, os.O_RDONLY, 0)
 	if err != nil {
@@ -734,11 +825,7 @@ func (d *Drive) download(ctx context.Context, p string) error {
 	_, err = io.Copy(io.Discard, until{w, h})
 	quiet()
 	have := d.have(p)
-	err = end(have, errors.Join(err, h.Close()))
-	if err == error(errCancelled) || err == error(errPaused) {
-		return nil
-	}
-	return err
+	return end(have, errors.Join(err, h.Close()))
 }
 
 func (d *Drive) enforceLimit(a *state.Account) {
@@ -753,7 +840,7 @@ func (d *Drive) enforceLimit(a *state.Account) {
 	var total int64
 	d.walkCache("", func(p string, m *meta) {
 		total += m.present()
-		if !m.Dirty && !a.IsKept(p) {
+		if !m.Dirty && !a.IsWanted(p) {
 			items = append(items, item{p, m})
 		}
 	})
@@ -796,10 +883,16 @@ func (d *Drive) maintain(ctx context.Context) error {
 		d.whole = whole
 		d.mu.Unlock()
 	}()
-	for _, k := range a.Kept {
+	for _, k := range slices.Concat(a.Kept, a.Fetch) {
 		err := d.download(ctx, k)
 		if err == nil && ctx.Err() == nil {
 			whole[k] = true
+			if slices.Contains(a.Fetch, k) {
+				errs = append(errs, d.fetched(k))
+			}
+		}
+		if halted(err) {
+			continue
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			if _, err := d.vfs.Stat(k); errors.Is(err, os.ErrNotExist) {
@@ -809,7 +902,7 @@ func (d *Drive) maintain(ctx context.Context) error {
 		}
 		delete(d.missing, k)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("keeping %s: %w", k, err))
+			errs = append(errs, fmt.Errorf("downloading %s: %w", k, err))
 		}
 	}
 	d.enforceLimit(a)
@@ -832,6 +925,9 @@ func (d *Drive) tend(ctx context.Context) error {
 
 // Run keeps files, limits and mirrors up to date until ctx ends.
 func (d *Drive) Run(ctx context.Context) {
+	d.mu.Lock()
+	d.running = ctx
+	d.mu.Unlock()
 	d.startMoves(ctx)
 	defer d.moves.wg.Wait()
 	if d.native != nil {

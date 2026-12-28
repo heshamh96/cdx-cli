@@ -277,7 +277,7 @@ func menuRun(ctx context.Context, action string, paths []string) (string, error)
 			var r drive.FreeResult
 			err = service.Call(n, "POST", "/free", rel, &r)
 			freed += r.Freed
-		case "keep", "unkeep":
+		case "download", "keep", "unkeep":
 			err = service.Call(n, "POST", "/"+action, rel, nil)
 		case "link":
 			var r struct{ URL string }
@@ -292,7 +292,12 @@ func menuRun(ctx context.Context, action string, paths []string) (string, error)
 	}
 	switch action {
 	case "free":
+		if freed == 0 {
+			return "Nothing to free here. It is online only already.", nil
+		}
 		return fmt.Sprintf("Freed %s. The files are still online.", size(freed)), nil
+	case "download":
+		return "Downloading. You can open this offline when it is done.", nil
 	case "keep":
 		return "This will stay on this device.", nil
 	case "unkeep":

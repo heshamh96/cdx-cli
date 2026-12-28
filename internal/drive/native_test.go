@@ -32,7 +32,7 @@ func newMac(t *testing.T) *fakeMac {
 	home := t.TempDir()
 	t.Setenv("CDX_HOME", filepath.Join(home, "c"))
 	m := &fakeMac{t: t, cloud: t.TempDir(), helper: filepath.Join(home, "helper")}
-	script := "#!/bin/sh\ncase $1 in add) echo '" + filepath.Join(home, "Locations") + "';; signal) echo s >> $0.signals;; evict|download) echo \"$*\" >> $0.log; shift 2; for i; do echo \"$i\"; done;; esac\n"
+	script := "#!/bin/sh\ncase $1 in add) echo '" + filepath.Join(home, "Locations") + "';; signal) echo s >> $0.signals;; here) cat $0.here || exit 1;; evict|download) echo \"$*\" >> $0.log; shift 2; for i; do echo \"$i\"; done;; esac\n"
 	if err := os.WriteFile(m.helper, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

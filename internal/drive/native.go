@@ -40,7 +40,8 @@ type native struct {
 	helper string
 	path   string
 	idx    *index
-	look   chan struct{} // asks for a check of what changed online
+	leave  map[string]bool // still to be freed; under mu
+	look   chan struct{}   // asks for a check of what changed online
 
 	mu      sync.Mutex
 	local   map[string]time.Time // files on this Mac: when they arrived
@@ -206,7 +207,7 @@ func (d *Drive) Attach(helper string, a *state.Account, label string) (ok bool, 
 	if err != nil {
 		return false, err
 	}
-	n := &native{d: d, helper: helper, idx: idx, local: map[string]time.Time{}, asked: map[string]time.Time{}, busy: map[string]int{}, stale: newQueue(), all: newQueue(), look: make(chan struct{}, 1)}
+	n := &native{d: d, helper: helper, idx: idx, local: map[string]time.Time{}, asked: map[string]time.Time{}, busy: map[string]int{}, leave: map[string]bool{}, stale: newQueue(), all: newQueue(), look: make(chan struct{}, 1)}
 	if n.path, err = runHelper(helper, "add", a.Name, label); err != nil {
 		return false, errors.Join(err, idx.db.Close())
 	}
@@ -265,6 +266,9 @@ func (n *native) push(q *queue, ids ...string) {
 func (n *native) watch(ctx context.Context) {
 	go n.badges(ctx)
 	n.signal()
+	if err := n.askHere(); err != nil {
+		fs.Errorf(nil, "cdx: %v", err)
+	}
 	// Checking a big drive takes minutes; fresh changes don't wait for it.
 	go n.work(ctx, &n.stale)
 	go n.work(ctx, &n.all)
@@ -668,7 +672,7 @@ func (n *native) list(ctx context.Context, p string) ([]Entry, error) {
 	out := make([]Entry, len(ks))
 	for i, k := range ks {
 		full := n.idx.path(k)
-		out[i] = Entry{Path: full, Dir: k.Dir, Size: max(k.Size, 0), ModTime: k.Mod, Status: n.status(k), Kept: a.IsKept(full)}
+		out[i] = Entry{Path: full, Dir: k.Dir, Size: max(k.Size, 0), ModTime: k.Mod, Status: n.status(k), Kept: a.IsKept(full), Wanted: !a.IsKept(full) && a.IsFetched(full)}
 	}
 	return out, nil
 }
@@ -733,6 +737,10 @@ func (n *native) evict(ids []string) (map[string]bool, error) {
 }
 
 func (n *native) free(p string, r *FreeResult) error {
+	if err := n.askHere(); err != nil {
+		fs.Errorf(nil, "cdx: %v", err)
+	}
+	n.signal() // or macOS refuses, as it still thinks that they are kept
 	n.idx.mu.Lock()
 	k, rest := n.idx.find(p)
 	var ks []*node
@@ -752,6 +760,13 @@ func (n *native) free(p string, r *FreeResult) error {
 	}
 	n.idx.mu.Unlock()
 	done, err := n.evict(ids)
+	n.mu.Lock()
+	for _, id := range ids {
+		if !done[id] { // open in an app, or macOS is slow; maintain goes on
+			n.leave[id] = true
+		}
+	}
+	n.mu.Unlock()
 	for _, c := range ks {
 		if done[c.ID] {
 			r.Freed += max(c.Size, 0)
@@ -780,7 +795,7 @@ func (n *native) enforceLimit(a *state.Account) error {
 	for id, at := range n.local {
 		if k := n.idx.get(id); k != nil {
 			total += max(k.Size, 0)
-			if n.busy[id] == 0 && !a.IsKept(n.idx.path(k)) {
+			if n.busy[id] == 0 && !a.IsWanted(n.idx.path(k)) {
 				files = append(files, file{id, at, max(k.Size, 0)})
 			}
 		}
@@ -838,8 +853,8 @@ func (n *native) missing(ctx context.Context, k *node) (ids []string, err error)
 // maintain asks macOS to download kept files that are not here, and forgets
 // marks of files that are gone. macOS itself keeps them current afterwards.
 func (n *native) maintain(ctx context.Context, a *state.Account) error {
-	var errs []error
-	for _, p := range a.Kept {
+	errs := []error{n.freeLeft(a)}
+	for _, p := range slices.Concat(a.Kept, a.Fetch) {
 		k, err := n.lookup(ctx, p)
 		if errors.Is(err, os.ErrNotExist) {
 			n.d.dropMissing(p)
@@ -850,29 +865,95 @@ func (n *native) maintain(ctx context.Context, a *state.Account) error {
 		if err == nil {
 			ids, err = n.missing(ctx, k)
 		}
-		for err == nil && len(ids) > 0 {
-			if err = ctx.Err(); err != nil {
-				break
+		if err == nil {
+			err = n.ask(ctx, p, ids)
+		}
+		if err == nil && slices.Contains(a.Fetch, p) {
+			n.idx.mu.Lock()
+			all := n.status(k) == "local"
+			n.idx.mu.Unlock()
+			if all {
+				err = n.d.fetched(p)
 			}
-			batch := ids[:min(len(ids), 20)]
-			ids = ids[len(batch):]
-			if a, err := n.d.account(); err != nil || !slices.Contains(a.Kept, p) {
-				break // no longer kept
-			}
-			n.d.set("Downloading "+p, nil)
-			var out string
-			out, err = runHelperUntil(ctx, n.helper, append([]string{"download", n.d.Name}, batch...)...)
-			n.mu.Lock()
-			for _, id := range strings.Fields(out) {
-				n.asked[id] = time.Now()
-			}
-			n.mu.Unlock()
 		}
 		if err != nil {
-			errs = append(errs, fmt.Errorf("keeping %s: %w", p, err))
+			errs = append(errs, fmt.Errorf("downloading %s: %w", p, err))
 		}
 	}
 	return errors.Join(append(errs, n.enforceLimit(a))...)
+}
+
+// bring downloads p now.
+func (n *native) bring(ctx context.Context, p string) error {
+	k, err := n.lookup(ctx, p)
+	if err != nil {
+		return err
+	}
+	ids, err := n.missing(ctx, k)
+	if err != nil {
+		return err
+	}
+	return n.ask(ctx, p, ids)
+}
+
+// ask lets macOS download items, as long as p is wanted.
+func (n *native) ask(ctx context.Context, p string, ids []string) error {
+	for len(ids) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		batch := ids[:min(len(ids), 20)]
+		ids = ids[len(batch):]
+		a, err := n.d.account()
+		if err != nil || !a.IsWanted(p) {
+			return err
+		}
+		n.d.set("Downloading "+p, nil)
+		out, err := runHelperUntil(ctx, n.helper, append([]string{"download", n.d.Name}, batch...)...)
+		n.mu.Lock()
+		for _, id := range strings.Fields(out) {
+			n.asked[id] = time.Now()
+		}
+		n.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// freeLeft frees what could not be freed when the user asked for it.
+func (n *native) freeLeft(a *state.Account) error {
+	n.idx.mu.Lock()
+	n.mu.Lock()
+	var ids []string
+	for id := range n.leave {
+		k := n.idx.get(id)
+		if _, here := n.local[id]; k == nil || !here || a.IsWanted(n.idx.path(k)) {
+			delete(n.leave, id)
+			continue
+		}
+		ids = append(ids, id)
+	}
+	n.mu.Unlock()
+	n.idx.mu.Unlock()
+	done, err := n.evict(ids)
+	n.mu.Lock()
+	for id := range done {
+		delete(n.leave, id)
+	}
+	n.mu.Unlock()
+	return err
+}
+
+// askHere asks macOS which files are here. It only reports changes by itself, so
+// without asking, cdx would know of none after a start.
+func (n *native) askHere() error {
+	out, err := runHelper(n.helper, "here", n.d.Name)
+	if err != nil {
+		return err
+	}
+	return n.hold(strings.Fields(out))
 }
 
 func (n *native) fill(ctx context.Context, s *Status) {
@@ -1166,7 +1247,7 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
 	n.mu.Lock()
 	_, asked := n.asked[k.ID]
 	n.mu.Unlock()
-	ctx, end, err := n.d.fetching(r.Context(), p, k.Size, asked || q.Get("auto") == "1" || a.IsKept(p))
+	ctx, end, err := n.d.fetching(r.Context(), p, k.Size, asked || q.Get("auto") == "1" || a.IsWanted(p))
 	if err != nil {
 		return err
 	}
@@ -1198,6 +1279,7 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
 	if at, e := strconv.ParseInt(q.Get("from"), 10, 64); e == nil && at > 0 && at <= size && q.Get("ver") == ver {
 		from = at
 	}
+	fs.Logf(nil, "cdx: sending %s from %d of %d (asked from %q, same version %v)", p, from, size, q.Get("from"), q.Get("ver") == ver)
 	x = n.d.track.start(p, "down", size)
 	x.set(from)
 	var body io.Reader = strings.NewReader("")
@@ -1332,6 +1414,11 @@ func (n *native) present(r io.Reader) error {
 	if err := json.NewDecoder(r).Decode(&ids); err != nil {
 		return err
 	}
+	return n.hold(ids)
+}
+
+// hold takes over the list of files that are on this Mac.
+func (n *native) hold(ids []string) error {
 	n.idx.mu.Lock()
 	n.mu.Lock()
 	now := map[string]time.Time{}
@@ -1341,7 +1428,7 @@ func (n *native) present(r io.Reader) error {
 			continue
 		}
 		at, was := n.local[id]
-		if !was && n.d.isFetching(n.idx.path(n.idx.get(id))) {
+		if p := n.idx.path(n.idx.get(id)); !was && (n.d.isFetching(p) || n.d.isHeld(p)) {
 			continue // on its way, not here
 		}
 		if now[id] = at; !was {

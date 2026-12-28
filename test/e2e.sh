@@ -61,6 +61,15 @@ t_keep() {
   # One file can be freed while a kept folder still downloads.
   "$CDX" keep d:long >/dev/null; "$CDX" free d:long/6 >/dev/null || fail "free while downloading"
   wait_for 40 '[ "$(status_of long/5)" = local ]'; [ "$(status_of long/6)" = online ] || fail "a freed file came back"
+  # Asked for once: it comes, and is not kept.
+  mkdir -p "$CLOUD/once/in"; echo 1 > "$CLOUD/once/1"; echo 2 > "$CLOUD/once/in/2"
+  "$CDX" sync d >/dev/null;   wait_for 20 '"$CDX" ls d: | grep -q once'
+  "$CDX" download d:once | grep -q "is being downloaded" || fail download
+  wait_for 40 '[ "$(status_of once/in/2)" = local ]'; wait_for 20 '! grep -q "\"fetch\"" "$CDX_HOME/state.json"'
+  "$CDX" --json ls d:once/1 | grep -q '"kept":false,"wanted":false' || fail "a file asked for once is kept: $("$CDX" --json ls d:once/1)"
+  # Freeing a folder frees what is deep in it.
+  "$CDX" free d:once | grep -q "from 2 files" || fail "free a folder"
+  [ "$(status_of once/in/2)" = online ] || fail "still here"
 }
 t_rename() {
   mkdir -p "$CLOUD/k/sub"; echo one > "$CLOUD/a"; echo two > "$CLOUD/k/sub/2"; start

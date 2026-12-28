@@ -14,6 +14,7 @@ import (
 type Action struct{ ID, Label string }
 
 var Actions = []Action{
+	{"download", "Make available offline"},
 	{"free", "Free up space"},
 	{"keep", "Always keep on this device"},
 	{"unkeep", "Stop keeping on this device"},

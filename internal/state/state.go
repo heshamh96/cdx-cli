@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -31,6 +32,7 @@ type Account struct {
 	Autostart  bool      `json:"autostart"`
 	PausedTo   time.Time `json:"pausedTo,omitzero"` // no syncing until then; Forever: until resumed
 	Kept       []string  `json:"kept"`
+	Fetch      []string  `json:"fetch,omitempty"` // to download once, until they are here
 	Mirrors    []Mirror  `json:"mirrors"`
 	Root       string    `json:"root,omitempty"` // development provider only
 }
@@ -154,6 +156,16 @@ func (a *Account) PauseEnds() *time.Time {
 		return nil
 	}
 	return &a.PausedTo
+}
+
+// IsWanted tells whether a file should be on this device: kept, or asked for once.
+func (a *Account) IsWanted(p string) bool {
+	return a.IsKept(p) || a.IsFetched(p)
+}
+
+// IsFetched tells whether a file waits for a download the user asked for.
+func (a *Account) IsFetched(p string) bool {
+	return slices.ContainsFunc(a.Fetch, func(f string) bool { return Under(p, f) })
 }
 
 func (a *Account) IsKept(p string) bool {

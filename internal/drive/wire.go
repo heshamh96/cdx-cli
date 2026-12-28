@@ -77,7 +77,9 @@ func isDownload(r *http.Request) bool {
 		return false
 	}
 	p := r.URL.Path
-	return r.URL.Query().Get("alt") == "media" || strings.Contains(p, "/export") || // Google
+	// OneDrive addresses folders by name, which may be anything.
+	google := strings.HasSuffix(r.URL.Host, "googleapis.com") || strings.HasSuffix(r.URL.Host, "google.com")
+	return google && (r.URL.Query().Get("alt") == "media" || strings.Contains(p, "/export")) ||
 		strings.HasSuffix(p, "/content") || strings.HasSuffix(p, "/contentStream") // OneDrive
 }
 
