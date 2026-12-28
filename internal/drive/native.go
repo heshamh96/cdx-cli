@@ -1,0 +1,1127 @@
+package drive
+
+import (
+	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/object"
+	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/vfs/vfscommon"
+
+	"github.com/heshamh96/cdx-cli/internal/state"
+)
+
+// native serves a drive to Apple's File Provider system, which puts it under
+// Locations in Finder and stores the local copies itself. The extension inside
+// Cloud-Drive-X calls the routes at the end of this file.
+type native struct {
+	d      *Drive
+	helper string
+	path   string
+	idx    *index
+
+	mu      sync.Mutex
+	local   map[string]time.Time // files on this Mac: when they arrived
+	asked   map[string]time.Time // downloads macOS was asked for
+	busy    map[string]int       // uploads in progress
+	pending int                  // changes macOS has yet to hand over
+	stale   map[string]bool      // folders to list again
+	wake    chan struct{}
+}
+
+const appHelper = "/Applications/Cloud-Drive-X.app/Contents/MacOS/cdx-files"
+
+// Helper finds the program that registers drives with macOS, or "".
+func Helper() string {
+	if runtime.GOOS != "darwin" || (os.Getenv("CDX_HOME") != "" || os.Getenv("CDX_DEV") != "") {
+		return ""
+	}
+	try := []string{appHelper}
+	if exe, err := os.Executable(); err == nil {
+		if exe, err = filepath.EvalSymlinks(exe); err == nil {
+			try = append([]string{filepath.Join(filepath.Dir(exe), "cdx-files")}, try...)
+		}
+	}
+	for _, p := range try {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+func runHelper(helper string, args ...string) (string, error) {
+	limit := 90 * time.Second
+	if args[0] == "download" {
+		limit = 6 * time.Hour
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	c := exec.CommandContext(ctx, helper, args...)
+	var msg strings.Builder
+	c.Stderr = &msg
+	out, err := c.Output()
+	if err != nil {
+		return "", fmt.Errorf("Finder: %s (%w)", strings.TrimSpace(msg.String()), err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// Forget removes a drive from Finder's Locations after signing out.
+func Forget(a *state.Account) error {
+	if a.Native == "" {
+		return nil
+	}
+	if fi, err := os.Lstat(a.Mountpoint); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		_ = os.Remove(a.Mountpoint)
+	}
+	_ = os.Remove(indexFile(a.Name))
+	if h := Helper(); h != "" {
+		_, err := runHelper(h, "remove", a.Name)
+		return err
+	}
+	return nil
+}
+
+func indexFile(name string) string { return filepath.Join(state.Home(), "index", name+".db") }
+
+// oldCache deals with files the mounted drive kept. It reports whether some
+// were never uploaded, in which case the drive must be mounted once more.
+func oldCache(name string) (dirty bool) {
+	root := state.CacheDir()
+	metas := filepath.Join(root, "vfsMeta", name)
+	_ = filepath.WalkDir(metas, func(p string, e os.DirEntry, err error) error {
+		if err == nil && !e.IsDir() {
+			if m := readMeta(p); m != nil && m.Dirty {
+				dirty = true
+			}
+		}
+		return nil
+	})
+	if !dirty {
+		_ = os.RemoveAll(metas)
+		_ = os.RemoveAll(filepath.Join(root, "vfs", name))
+	}
+	return dirty
+}
+
+// Attach shows the drive under Locations. ok is false if it has to be mounted.
+func (d *Drive) Attach(helper string, a *state.Account, label string) (ok bool, err error) {
+	if helper == "" || oldCache(a.Name) {
+		return false, nil
+	}
+	idx, err := openIndex(indexFile(a.Name))
+	if err != nil {
+		return false, err
+	}
+	n := &native{d: d, helper: helper, idx: idx, local: map[string]time.Time{}, asked: map[string]time.Time{}, busy: map[string]int{}, stale: map[string]bool{}, wake: make(chan struct{}, 1)}
+	if n.path, err = runHelper(helper, "add", a.Name, label); err != nil {
+		return false, errors.Join(err, idx.db.Close())
+	}
+	d.native = n
+	// The familiar folder in the home folder leads to the drive.
+	_ = os.Remove(a.Mountpoint) // only an empty folder or an old link
+	if err := os.Symlink(n.path, a.Mountpoint); err != nil && !errors.Is(err, os.ErrExist) {
+		fs.Errorf(nil, "cdx: %v", err)
+	}
+	return true, state.UpdateAccount(a.Name, func(a *state.Account) error { a.Native = n.path; return nil })
+}
+
+func (n *native) signal() {
+	if _, err := runHelper(n.helper, "signal", n.d.Name); err != nil {
+		fs.Errorf(nil, "cdx: %v", err)
+	}
+}
+
+func (n *native) close() error {
+	for i := 0; i < 300; i++ { // uploads get 30s to finish
+		n.mu.Lock()
+		left := len(n.busy)
+		n.mu.Unlock()
+		if left == 0 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	_, err := runHelper(n.helper, "pause", n.d.Name)
+	n.idx.mu.Lock()
+	defer n.idx.mu.Unlock()
+	return errors.Join(err, n.idx.db.Close())
+}
+
+// watch lists folders again when something changed online.
+func (n *native) watch(ctx context.Context) {
+	n.signal()
+	n.refreshAll()
+	every := 5 * time.Minute
+	if notify := n.d.fs.Features().ChangeNotify; notify != nil {
+		poll := make(chan time.Duration, 1)
+		poll <- time.Duration(vfscommon.Opt.PollInterval)
+		notify(ctx, func(p string, _ fs.EntryType) { n.changed(p) }, poll)
+	} else {
+		every = 3 * time.Second // only the local test drive
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if every < time.Minute {
+				n.refreshAll()
+			}
+		case <-n.wake:
+			time.Sleep(time.Second) // changes come in bursts
+		}
+		n.mu.Lock()
+		dirs := n.stale
+		n.stale = map[string]bool{}
+		n.mu.Unlock()
+		var g sync.WaitGroup
+		var news bool
+		slot := make(chan struct{}, 4)
+		for id := range dirs {
+			g.Add(1)
+			slot <- struct{}{}
+			go func() {
+				defer func() { <-slot; g.Done() }()
+				c, err := n.refresh(ctx, id)
+				if err != nil && ctx.Err() == nil && !gone(err) {
+					fs.Errorf(nil, "cdx: refresh: %v", err)
+				}
+				n.mu.Lock()
+				news = news || c
+				n.mu.Unlock()
+			}()
+		}
+		g.Wait()
+		if news {
+			n.signal()
+			n.d.Kick() // kept folders may have new files
+		}
+	}
+}
+
+func (n *native) mark(ids ...string) {
+	n.mu.Lock()
+	for _, id := range ids {
+		n.stale[id] = true
+	}
+	n.mu.Unlock()
+	select {
+	case n.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (n *native) changed(p string) {
+	n.idx.mu.Lock()
+	k, rest := n.idx.find(strings.Trim(p, "/"))
+	ids := []string{}
+	if k.Listed {
+		ids = append(ids, k.ID)
+	}
+	if up := n.idx.get(k.Parent); rest == "" && up != nil && up.Listed {
+		ids = append(ids, up.ID)
+	}
+	n.idx.mu.Unlock()
+	if len(ids) > 0 {
+		n.mark(ids...)
+	}
+}
+
+func (n *native) refreshAll() {
+	n.idx.mu.Lock()
+	var ids []string
+	for id, k := range n.idx.nodes {
+		if k.Listed && !k.Gone {
+			ids = append(ids, id)
+		}
+	}
+	n.idx.mu.Unlock()
+	n.mark(ids...)
+}
+
+func gone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, fs.ErrorDirNotFound) || errors.Is(err, fs.ErrorObjectNotFound)
+}
+
+func (n *native) entry(ctx context.Context, e fs.DirEntry) entry {
+	_, dir := e.(fs.Directory)
+	out := entry{name: path.Base(e.Remote()), dir: dir, size: e.Size(), mod: e.ModTime(ctx)}
+	if i, ok := e.(fs.IDer); ok {
+		out.id = i.ID()
+	}
+	if dir {
+		out.size, out.ver = 0, "folder"
+		return out
+	}
+	h := ""
+	if o, ok := e.(fs.Object); ok && !n.d.fs.Features().SlowHash {
+		if t := n.d.fs.Hashes().GetOne(); t != 0 {
+			h, _ = o.Hash(ctx, t)
+		}
+	}
+	if h == "" { // Google Docs, or a service without quick checksums
+		h = strconv.FormatInt(out.mod.UnixNano(), 36)
+	}
+	out.ver = fmt.Sprintf("%x", sha1.Sum(fmt.Appendf(nil, "%s %d", h, out.size)))
+	return out
+}
+
+// refresh lists one folder online and reports whether anything was new.
+func (n *native) refresh(ctx context.Context, id string) (bool, error) {
+	n.idx.mu.Lock()
+	k, seq := n.idx.get(id), n.idx.seq
+	p := n.idx.path(k)
+	n.idx.mu.Unlock()
+	if k == nil {
+		return false, os.ErrNotExist
+	}
+	es, err := n.d.fs.List(ctx, p)
+	if err != nil {
+		if gone(err) {
+			n.idx.mu.Lock()
+			up := n.idx.get(k.Parent)
+			n.idx.mu.Unlock()
+			if up != nil && up.Listed {
+				n.mark(up.ID)
+			}
+		}
+		return false, err
+	}
+	out := make([]entry, 0, len(es))
+	for _, e := range es {
+		out = append(out, n.entry(ctx, e))
+	}
+	return n.idx.list(id, out, seq)
+}
+
+// record stores what the service returned for an item we changed or read.
+func (n *native) record(ctx context.Context, parent string, e fs.DirEntry, keepID string) (*node, error) {
+	n.idx.mu.Lock()
+	defer n.idx.mu.Unlock()
+	en := n.entry(ctx, e)
+	if old := n.idx.get(keepID); old != nil && (en.id == "" || en.id == keepID) {
+		// Keep the identity of a renamed item on services without IDs.
+		c := *old
+		c.Parent, c.Name, c.Ver, c.Size = parent, en.name, en.ver, en.size
+		if !c.Dir {
+			c.Mod = en.mod.UTC()
+		}
+		return &c, n.idx.save(&c)
+	}
+	k, changed := n.idx.put(parent, en)
+	return k, n.idx.save(changed...)
+}
+
+// stat reads a file's current state online.
+func (n *native) stat(ctx context.Context, k *node) (fs.Object, *node, error) {
+	n.idx.mu.Lock()
+	p := n.idx.path(k)
+	n.idx.mu.Unlock()
+	o, err := n.d.fs.NewObject(ctx, p)
+	if err != nil {
+		return nil, nil, err
+	}
+	e := n.entry(ctx, o)
+	if e.ver == k.Ver && (e.id == "" || e.id == k.ID) {
+		return o, k, nil
+	}
+	k, err = n.record(ctx, k.Parent, o, k.ID)
+	return o, k, err
+}
+
+type item struct {
+	*node
+	Kept bool `json:"kept"`
+	Here bool `json:"here"` // on this Mac
+}
+
+func (n *native) item(k *node) item {
+	n.idx.mu.Lock()
+	defer n.idx.mu.Unlock()
+	return n.items(k)[0]
+}
+
+// items adds which nodes were marked to be kept. Callers hold the index lock.
+func (n *native) items(ks ...*node) []item {
+	a, _ := n.d.account()
+	out := make([]item, len(ks))
+	for i, k := range ks {
+		out[i] = item{node: k}
+		n.mu.Lock()
+		_, out[i].Here = n.local[k.ID]
+		n.mu.Unlock()
+		if k.Dir {
+			out[i].Here = true // folders may hold local files; freeing one always works
+		}
+		if a != nil && !k.Gone {
+			out[i].Kept = slices.Contains(a.Kept, n.idx.path(k))
+		}
+	}
+	return out
+}
+
+// lookup finds an item by path, listing folders that were never opened.
+func (n *native) lookup(ctx context.Context, p string) (*node, error) {
+	for {
+		n.idx.mu.Lock()
+		k, rest := n.idx.find(p)
+		n.idx.mu.Unlock()
+		if rest == "" {
+			return k, nil
+		}
+		if !k.Dir || k.Listed {
+			return nil, fmt.Errorf("%s: %w", p, os.ErrNotExist)
+		}
+		if _, err := n.refresh(ctx, k.ID); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (n *native) status(k *node) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !k.Dir {
+		if n.busy[k.ID] > 0 {
+			return "uploading"
+		}
+		if _, ok := n.local[k.ID]; ok {
+			return "local"
+		}
+		return "online"
+	}
+	here, all := 0, 0
+	n.idx.walk(k, func(c *node) {
+		if c.Dir {
+			if !c.Listed {
+				all++
+			}
+			return
+		}
+		all++
+		if _, ok := n.local[c.ID]; ok {
+			here++
+		}
+	})
+	switch {
+	case here == 0:
+		return "online"
+	case here == all:
+		return "local"
+	}
+	return "partial"
+}
+
+func (n *native) list(ctx context.Context, p string) ([]Entry, error) {
+	k, err := n.lookup(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	if k.Dir && !k.Listed {
+		if _, err := n.refresh(ctx, k.ID); err != nil {
+			return nil, err
+		}
+	}
+	a, err := n.d.account()
+	if err != nil {
+		return nil, err
+	}
+	n.idx.mu.Lock()
+	defer n.idx.mu.Unlock()
+	ks := []*node{k}
+	if k.Dir {
+		ks = n.idx.children(k.ID)
+	}
+	out := make([]Entry, len(ks))
+	for i, k := range ks {
+		full := n.idx.path(k)
+		out[i] = Entry{Path: full, Dir: k.Dir, Size: max(k.Size, 0), ModTime: k.Mod, Status: n.status(k), Kept: a.IsKept(full)}
+	}
+	return out, nil
+}
+
+// touch makes macOS read an item again, such as after its kept mark changed.
+func (n *native) touch(p string) {
+	n.idx.mu.Lock()
+	if k, rest := n.idx.find(p); rest == "" {
+		c := *k
+		_ = n.idx.save(&c)
+	}
+	n.idx.mu.Unlock()
+	n.signal()
+}
+
+// moved tells macOS about files that came to or left this Mac, for their badges.
+func (n *native) moved(ids []string) {
+	n.idx.mu.Lock()
+	var ks []*node
+	for _, id := range ids {
+		if k := n.idx.get(id); k != nil {
+			c := *k
+			ks = append(ks, &c)
+		}
+	}
+	err := n.idx.save(ks...)
+	n.idx.mu.Unlock()
+	if err != nil {
+		fs.Errorf(nil, "cdx: %v", err)
+	}
+	if len(ks) > 0 {
+		n.signal()
+	}
+}
+
+func (n *native) evict(ids []string) (map[string]bool, error) {
+	done := map[string]bool{}
+	defer func() { n.moved(slices.Collect(maps.Keys(done))) }()
+	for len(ids) > 0 {
+		batch := ids[:min(len(ids), 200)]
+		ids = ids[len(batch):]
+		out, err := runHelper(n.helper, append([]string{"evict", n.d.Name}, batch...)...)
+		if err != nil {
+			return done, err
+		}
+		n.mu.Lock()
+		for _, id := range strings.Fields(out) {
+			done[id] = true
+			delete(n.local, id)
+			delete(n.asked, id)
+		}
+		n.mu.Unlock()
+	}
+	return done, nil
+}
+
+func (n *native) free(p string, r *FreeResult) error {
+	n.touch(p)
+	n.idx.mu.Lock()
+	k, rest := n.idx.find(p)
+	var ks []*node
+	if rest == "" {
+		n.mu.Lock()
+		n.idx.walk(k, func(c *node) {
+			if _, ok := n.local[c.ID]; ok {
+				ks = append(ks, c)
+			}
+		})
+		n.mu.Unlock()
+	}
+	paths := map[string]string{}
+	ids := make([]string, len(ks))
+	for i, c := range ks {
+		ids[i], paths[c.ID] = c.ID, n.idx.path(c)
+	}
+	n.idx.mu.Unlock()
+	done, err := n.evict(ids)
+	for _, c := range ks {
+		if done[c.ID] {
+			r.Freed += max(c.Size, 0)
+			r.Files++
+		} else {
+			r.Skipped = append(r.Skipped, paths[c.ID])
+		}
+	}
+	return err
+}
+
+// enforceLimit removes the copies that arrived first.
+func (n *native) enforceLimit(a *state.Account) error {
+	if a.CacheLimit <= 0 {
+		return nil
+	}
+	type file struct {
+		id   string
+		at   time.Time
+		size int64
+	}
+	var files []file
+	var total int64
+	n.idx.mu.Lock()
+	n.mu.Lock()
+	for id, at := range n.local {
+		if k := n.idx.get(id); k != nil {
+			total += max(k.Size, 0)
+			if n.busy[id] == 0 && !a.IsKept(n.idx.path(k)) {
+				files = append(files, file{id, at, max(k.Size, 0)})
+			}
+		}
+	}
+	n.mu.Unlock()
+	n.idx.mu.Unlock()
+	sort.Slice(files, func(i, j int) bool { return files[i].at.Before(files[j].at) })
+	var ids []string
+	for _, f := range files {
+		if total <= a.CacheLimit {
+			break
+		}
+		total -= f.size
+		ids = append(ids, f.id)
+	}
+	_, err := n.evict(ids)
+	return err
+}
+
+// missing lists what a kept item still needs: folders before their contents,
+// since macOS only knows files of folders it has opened.
+func (n *native) missing(ctx context.Context, k *node) (ids []string, err error) {
+	if !k.Dir {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if _, ok := n.local[k.ID]; ok || time.Since(n.asked[k.ID]) < 5*time.Minute {
+			return nil, nil
+		}
+		return []string{k.ID}, nil
+	}
+	if !k.Listed {
+		if _, err := n.refresh(ctx, k.ID); err != nil {
+			return nil, err
+		}
+	}
+	n.idx.mu.Lock()
+	kids := n.idx.children(k.ID)
+	n.idx.mu.Unlock()
+	for _, c := range kids {
+		more, err := n.missing(ctx, c)
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, more...)
+	}
+	if len(ids) > 0 {
+		ids = append([]string{k.ID}, ids...)
+	}
+	return ids, nil
+}
+
+// maintain asks macOS to download kept files that are not here, and forgets
+// marks of files that are gone. macOS itself keeps them current afterwards.
+func (n *native) maintain(ctx context.Context, a *state.Account) error {
+	var errs []error
+	for _, p := range a.Kept {
+		k, err := n.lookup(ctx, p)
+		if errors.Is(err, os.ErrNotExist) {
+			n.d.dropMissing(p)
+			continue
+		}
+		delete(n.d.missing, p)
+		var ids []string
+		if err == nil {
+			ids, err = n.missing(ctx, k)
+		}
+		for err == nil && len(ids) > 0 {
+			batch := ids[:min(len(ids), 20)]
+			ids = ids[len(batch):]
+			if a, err := n.d.account(); err != nil || !slices.Contains(a.Kept, p) {
+				break // no longer kept
+			}
+			n.d.set("Downloading "+p, nil)
+			var out string
+			out, err = runHelper(n.helper, append([]string{"download", n.d.Name}, batch...)...)
+			n.mu.Lock()
+			for _, id := range strings.Fields(out) {
+				n.asked[id] = time.Now()
+			}
+			n.mu.Unlock()
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("keeping %s: %w", p, err))
+		}
+	}
+	return errors.Join(append(errs, n.enforceLimit(a))...)
+}
+
+func (n *native) fill(ctx context.Context, s *Status) {
+	s.Mountpoint = n.path
+	if about := n.d.fs.Features().About; about != nil {
+		if u, err := about(ctx); err == nil {
+			if u.Used != nil {
+				s.Used = *u.Used
+			}
+			if u.Total != nil {
+				s.Total = *u.Total
+			}
+		}
+	}
+	n.idx.mu.Lock()
+	defer n.idx.mu.Unlock()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for id := range n.local {
+		if k := n.idx.get(id); k != nil {
+			s.Local += max(k.Size, 0)
+		}
+	}
+	s.Uploading = max(len(n.busy), n.pending)
+}
+
+func (n *native) working(id string) func() {
+	n.mu.Lock()
+	n.busy[id]++
+	n.mu.Unlock()
+	return func() {
+		n.mu.Lock()
+		if n.busy[id]--; n.busy[id] <= 0 {
+			delete(n.busy, id)
+		}
+		n.mu.Unlock()
+	}
+}
+
+// problem is an error the extension translates for macOS.
+type problem struct {
+	Code string `json:"code"` // missing, exists, changed, full
+	Msg  string `json:"error"`
+	Item *item  `json:"item,omitempty"`
+}
+
+func (p *problem) Error() string { return p.Msg }
+
+func (n *native) need(id string) (*node, error) {
+	n.idx.mu.Lock()
+	defer n.idx.mu.Unlock()
+	if k := n.idx.get(id); k != nil {
+		return k, nil
+	}
+	return nil, &problem{Code: "missing", Msg: "no longer online"}
+}
+
+// place checks that name is free in a folder and returns its full path.
+func (n *native) place(ctx context.Context, parent, name, self string) (string, error) {
+	up, err := n.need(parent)
+	if err != nil {
+		return "", err
+	}
+	if name == "" || strings.Contains(name, "/") {
+		return "", errors.New("bad name")
+	}
+	if _, err := n.refresh(ctx, parent); err != nil {
+		return "", err
+	}
+	n.idx.mu.Lock()
+	defer n.idx.mu.Unlock()
+	for _, k := range n.idx.children(parent) {
+		if k.ID != self && strings.EqualFold(k.Name, name) {
+			it := n.items(k)[0]
+			return "", &problem{Code: "exists", Msg: name + " already exists", Item: &it}
+		}
+	}
+	return path.Join(n.idx.path(up), name), nil
+}
+
+func (n *native) create(r *http.Request) (*item, error) {
+	ctx, q := r.Context(), r.URL.Query()
+	parent, name := q.Get("parent"), q.Get("name")
+	p, err := n.place(ctx, parent, name, "")
+	if err != nil {
+		var pr *problem
+		if errors.As(err, &pr) && pr.Code == "exists" && pr.Item.Dir && q.Get("dir") == "1" {
+			return pr.Item, nil // both sides made the same folder
+		}
+		return nil, err
+	}
+	if q.Get("dir") == "1" {
+		if err := n.d.fs.Mkdir(ctx, p); err != nil {
+			return nil, err
+		}
+		if _, err := n.refresh(ctx, parent); err != nil {
+			return nil, err
+		}
+		n.idx.mu.Lock()
+		k := n.idx.get(n.idx.kids[parent][name])
+		n.idx.mu.Unlock()
+		if k == nil {
+			return nil, errors.New("the new folder is not online yet")
+		}
+		it := n.item(k)
+		return &it, nil
+	}
+	defer n.working("new " + p)()
+	o, err := n.d.fs.Put(ctx, r.Body, source(r, p))
+	if err != nil {
+		return nil, err
+	}
+	k, err := n.record(ctx, parent, o, "")
+	if err != nil {
+		return nil, err
+	}
+	n.arrived(k.ID)
+	it := n.item(k)
+	return &it, nil
+}
+
+func (n *native) arrived(id string) {
+	n.mu.Lock()
+	n.local[id] = time.Now()
+	n.mu.Unlock()
+}
+
+func source(r *http.Request, p string) fs.ObjectInfo {
+	mod := time.Now()
+	if ms, err := strconv.ParseInt(r.URL.Query().Get("mod"), 10, 64); err == nil {
+		mod = time.UnixMilli(ms)
+	}
+	return object.NewStaticObjectInfo(p, mod, r.ContentLength, true, nil, nil)
+}
+
+type modified struct {
+	Item    *item `json:"item"`
+	Refetch bool  `json:"refetch"` // the online contents won
+}
+
+func (n *native) modify(r *http.Request) (*modified, error) {
+	ctx, q := r.Context(), r.URL.Query()
+	k, err := n.need(q.Get("id"))
+	if err != nil {
+		return nil, err
+	}
+	out := &modified{}
+	defer n.working(k.ID)()
+	parent, name := k.Parent, k.Name
+	if q.Has("parent") {
+		parent = q.Get("parent")
+	}
+	if q.Has("name") {
+		name = q.Get("name")
+	}
+	if parent != k.Parent || name != k.Name {
+		to, err := n.place(ctx, parent, name, k.ID)
+		if err != nil {
+			return nil, err
+		}
+		n.idx.mu.Lock()
+		from := n.idx.path(k)
+		n.idx.mu.Unlock()
+		if k.Dir {
+			if err := operations.DirMove(ctx, n.d.fs, from, to); err != nil {
+				return nil, err
+			}
+			c := *k
+			c.Parent, c.Name = parent, name
+			n.idx.mu.Lock()
+			err = n.idx.save(&c)
+			n.idx.mu.Unlock()
+			k = &c
+		} else {
+			var o fs.Object
+			if o, err = n.d.fs.NewObject(ctx, from); err == nil {
+				if o, err = operations.Move(ctx, n.d.fs, nil, to, o); err == nil {
+					k, err = n.record(ctx, parent, o, k.ID)
+				}
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if q.Get("contents") == "1" {
+		o, cur, err := n.stat(ctx, k)
+		if err != nil {
+			return nil, err
+		}
+		if base := q.Get("base"); base != "" && base != cur.Ver {
+			// Changed on both sides: keep both, like every sync app.
+			ext := path.Ext(name)
+			copyName := fmt.Sprintf("%s (conflict %s)%s", strings.TrimSuffix(name, ext), time.Now().Format("2006-01-02 15.04.05"), ext)
+			p, err := n.place(ctx, parent, copyName, "")
+			if err != nil {
+				return nil, err
+			}
+			c, err := n.d.fs.Put(ctx, r.Body, source(r, p))
+			if err != nil {
+				return nil, err
+			}
+			if _, err := n.record(ctx, parent, c, ""); err != nil {
+				return nil, err
+			}
+			k, out.Refetch = cur, true
+			defer func() { go n.signal() }()
+		} else {
+			if err := o.Update(ctx, r.Body, source(r, o.Remote())); err != nil {
+				return nil, err
+			}
+			if k, err = n.record(ctx, parent, o, k.ID); err != nil {
+				return nil, err
+			}
+			n.arrived(k.ID)
+		}
+	} else if q.Has("mod") && !k.Dir {
+		if o, _, err := n.stat(ctx, k); err == nil {
+			if err := o.SetModTime(ctx, source(r, "").ModTime(ctx)); err == nil {
+				if k, err = n.record(ctx, parent, o, k.ID); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	it := n.item(k)
+	out.Item = &it
+	return out, nil
+}
+
+func (n *native) remove(ctx context.Context, k *node, recursive bool, base string) error {
+	var err error
+	if k.ID == rootID {
+		return errors.New("the drive itself cannot be deleted")
+	}
+	n.idx.mu.Lock()
+	p := n.idx.path(k)
+	n.idx.mu.Unlock()
+	if k.Dir {
+		if recursive {
+			err = operations.Purge(ctx, n.d.fs, p)
+		} else {
+			err = n.d.fs.Rmdir(ctx, p)
+		}
+	} else {
+		var o fs.Object
+		var cur *node
+		if o, cur, err = n.stat(ctx, k); err == nil {
+			if base != "" && base != cur.Ver {
+				it := n.item(cur)
+				return &problem{Code: "changed", Msg: "changed online", Item: &it}
+			}
+			err = o.Remove(ctx)
+		}
+	}
+	if err != nil && !gone(err) {
+		return err
+	}
+	n.idx.mu.Lock()
+	err = n.idx.save(n.idx.tombs(k)...)
+	n.idx.mu.Unlock()
+	return err
+}
+
+// contents sends a file. Its length must be known first, so that a broken
+// connection can't look like the end of the file.
+func (n *native) contents(w http.ResponseWriter, r *http.Request) error {
+	ctx := r.Context()
+	k, err := n.need(r.URL.Query().Get("id"))
+	if err != nil {
+		return err
+	}
+	o, k, err := n.stat(ctx, k)
+	if err != nil {
+		return err
+	}
+	in, err := operations.Open(ctx, o)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	size, body := o.Size(), io.Reader(in)
+	if size < 0 {
+		tmp, err := os.CreateTemp("", "cdx")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(tmp.Name())
+		defer tmp.Close()
+		if size, err = io.Copy(tmp, in); err != nil {
+			return err
+		}
+		if _, err = tmp.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		body = tmp
+	}
+	n.arrived(k.ID)
+	b, _ := json.Marshal(n.item(k))
+	w.Header().Set("X-Item", base64.StdEncoding.EncodeToString(b))
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	if _, err := io.Copy(w, body); err != nil {
+		fs.Errorf(nil, "cdx: sending %s: %v", o.Remote(), err)
+		panic(http.ErrAbortHandler)
+	}
+	return nil
+}
+
+type page struct {
+	Items  []item   `json:"items"`
+	Gone   []string `json:"gone"`
+	Anchor string   `json:"anchor"`
+	More   bool     `json:"more"`
+}
+
+const pageSize = 5000
+
+func (n *native) children(r *http.Request) (*page, error) {
+	id := r.URL.Query().Get("id")
+	from, _ := strconv.Atoi(r.URL.Query().Get("from"))
+	if from == 0 {
+		if _, err := n.need(id); err != nil {
+			return nil, err
+		}
+		if _, err := n.refresh(r.Context(), id); err != nil {
+			return nil, err
+		}
+	}
+	n.idx.mu.Lock()
+	defer n.idx.mu.Unlock()
+	ks := n.idx.children(id)
+	ks = ks[min(from, len(ks)):]
+	more := len(ks) > pageSize
+	return &page{Items: n.items(ks[:min(len(ks), pageSize)]...), More: more, Anchor: anchor(n.idx.epoch, n.idx.seq)}, nil
+}
+
+func (n *native) changes(since string) (*page, error) {
+	n.idx.mu.Lock()
+	defer n.idx.mu.Unlock()
+	out := &page{Items: []item{}, Gone: []string{}, Anchor: anchor(n.idx.epoch, n.idx.seq)}
+	if since == "" {
+		return out, nil
+	}
+	seq, ok := n.idx.parseAnchor(since)
+	if !ok {
+		return nil, &problem{Code: "expired", Msg: "start over"}
+	}
+	ks, more := n.idx.since(seq, pageSize)
+	var live []*node
+	for _, k := range ks {
+		if k.Gone {
+			out.Gone = append(out.Gone, k.ID)
+		} else {
+			live = append(live, k)
+		}
+	}
+	out.Items, out.More = n.items(live...), more
+	if more {
+		out.Anchor = anchor(n.idx.epoch, ks[len(ks)-1].Seq)
+	}
+	return out, nil
+}
+
+// present takes the list of files that macOS has on disk.
+func (n *native) present(r io.Reader) error {
+	var ids []string
+	if err := json.NewDecoder(r).Decode(&ids); err != nil {
+		return err
+	}
+	n.idx.mu.Lock()
+	n.mu.Lock()
+	now := map[string]time.Time{}
+	var changed []string
+	for _, id := range ids {
+		if k := n.idx.get(id); k == nil || k.Dir {
+			continue
+		}
+		if now[id] = n.local[id]; now[id].IsZero() {
+			now[id] = time.Now()
+			changed = append(changed, id)
+		}
+	}
+	for id := range n.local {
+		if _, ok := now[id]; !ok {
+			changed = append(changed, id)
+		}
+	}
+	n.local = now
+	n.mu.Unlock()
+	n.idx.mu.Unlock()
+	n.moved(changed)
+	return nil
+}
+
+// Routes adds what the extension needs. Mounted drives have none.
+func (d *Drive) Routes(mux *http.ServeMux, action func(name string, paths []string) error) {
+	n := d.native
+	if n == nil {
+		return
+	}
+	fail := func(w http.ResponseWriter, err error) {
+		var p *problem
+		if !errors.As(err, &p) {
+			p = &problem{Msg: err.Error()}
+			if gone(err) {
+				p.Code = "missing"
+			}
+			fs.Errorf(nil, "cdx: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(p)
+	}
+	on := func(route string, fn func(r *http.Request) (any, error)) {
+		mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
+			v, err := fn(r)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(v)
+		})
+	}
+	ok := map[string]bool{"ok": true}
+	on("GET /fp/item", func(r *http.Request) (any, error) {
+		k, err := n.need(r.URL.Query().Get("id"))
+		if err != nil {
+			return nil, err
+		}
+		return n.item(k), nil
+	})
+	on("GET /fp/children", func(r *http.Request) (any, error) { return n.children(r) })
+	on("GET /fp/changes", func(r *http.Request) (any, error) { return n.changes(r.URL.Query().Get("since")) })
+	on("POST /fp/create", func(r *http.Request) (any, error) { return n.create(r) })
+	on("POST /fp/modify", func(r *http.Request) (any, error) { return n.modify(r) })
+	on("POST /fp/delete", func(r *http.Request) (any, error) {
+		q := r.URL.Query()
+		k, err := n.need(q.Get("id"))
+		if err != nil {
+			return ok, nil // already gone
+		}
+		return ok, n.remove(r.Context(), k, q.Get("recursive") == "1", q.Get("base"))
+	})
+	on("POST /fp/present", func(r *http.Request) (any, error) { return ok, n.present(r.Body) })
+	on("POST /fp/action", func(r *http.Request) (any, error) {
+		var ids []string
+		if err := json.NewDecoder(r.Body).Decode(&ids); err != nil {
+			return nil, err
+		}
+		var paths []string
+		for _, id := range ids {
+			k, err := n.need(id)
+			if err != nil {
+				return nil, err
+			}
+			n.idx.mu.Lock()
+			paths = append(paths, d.Name+":"+n.idx.path(k))
+			n.idx.mu.Unlock()
+		}
+		return ok, action(r.URL.Query().Get("name"), paths)
+	})
+	on("POST /fp/pending", func(r *http.Request) (any, error) {
+		c, err := strconv.Atoi(r.URL.Query().Get("count"))
+		n.mu.Lock()
+		n.pending = c
+		n.mu.Unlock()
+		return ok, err
+	})
+	mux.HandleFunc("GET /fp/contents", func(w http.ResponseWriter, r *http.Request) {
+		if err := n.contents(w, r); err != nil {
+			fail(w, err)
+		}
+	})
+}

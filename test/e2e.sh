@@ -120,6 +120,9 @@ t_menu() {
   else
     "$HOME/.local/share/nautilus/scripts/cdx/Free up space" "$MNT/"*.txt | grep -q "Freed 3" || fail "menu action"
     [ -f "$HOME/.local/share/kio/servicemenus/cdx.desktop" ] || fail kde
+    [ -s "$HOME/.local/share/icons/hicolor/scalable/emblems/emblem-cdx-online.svg" ] || fail "marker icons"
+    for m in nautilus nemo caja; do python3 -m py_compile "$HOME/.local/share/$m-python/extensions/cdx_markers.py" || fail "$m markers"; done
+    rm -r "$HOME/.local/share/"*-python/extensions/__pycache__
   fi
   "$CDX" menu off | grep -q "are off" || fail off
   [ -z "$(find "$HOME/Library/Services" "$HOME/.local/share" "$HOME/.config/caja" -name "*cdx*" 2>/dev/null)" ] || fail "menu left files behind"

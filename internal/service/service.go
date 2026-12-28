@@ -52,8 +52,14 @@ func Serve(name string) error {
 	if err != nil {
 		return err
 	}
-	if err := d.Mount(a.Mountpoint, label(a)); err != nil {
+	native, err := d.Attach(drive.Helper(), a, label(a))
+	if err != nil {
 		return err
+	}
+	if !native {
+		if err := d.Mount(a.Mountpoint, label(a)); err != nil {
+			return err
+		}
 	}
 	l, err := net.Listen("unix", sock)
 	if err != nil {
@@ -61,7 +67,7 @@ func Serve(name string) error {
 	}
 	_ = os.Chmod(sock, 0o600)
 	defer os.Remove(sock)
-	bookmark(a, true)
+	bookmark(a, !native) // Locations has it already
 	defer bookmark(a, false)
 
 	srv := &http.Server{Handler: handler(d, stop)}
@@ -78,8 +84,24 @@ func Serve(name string) error {
 	return err
 }
 
+// menuAction runs a right-click action. Apple's sandbox does not let the
+// extension that offers them start cdx itself.
+func menuAction(name string, paths []string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	c := exec.Command(exe, append([]string{"menu", "run", name, "--"}, paths...)...)
+	if err := c.Start(); err != nil {
+		return err
+	}
+	go c.Wait()
+	return nil
+}
+
 func handler(d *drive.Drive, stop func()) http.Handler {
 	mux := http.NewServeMux()
+	d.Routes(mux, menuAction)
 	on := func(route string, fn func(r *http.Request, p string) (any, error)) {
 		mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
 			v, err := fn(r, r.URL.Query().Get("path"))
@@ -101,19 +123,6 @@ func handler(d *drive.Drive, stop func()) http.Handler {
 	on("POST /link", func(r *http.Request, p string) (any, error) {
 		u, err := d.Link(r.Context(), p)
 		return map[string]string{"url": u}, err
-	})
-	// Sandboxed file manager extensions can't start cdx themselves.
-	on("POST /menu", func(r *http.Request, action string) (any, error) {
-		exe, err := os.Executable()
-		if err != nil {
-			return nil, err
-		}
-		c := exec.Command(exe, append([]string{"menu", "run", action, "--"}, r.URL.Query()["file"]...)...)
-		if err := c.Start(); err != nil {
-			return nil, err
-		}
-		go c.Wait()
-		return ok, nil
 	})
 	on("POST /stop", func(*http.Request, string) (any, error) {
 		time.AfterFunc(100*time.Millisecond, stop)
@@ -357,6 +366,7 @@ const finderSidebar = `ObjC.import("Foundation"); ObjC.import("CoreServices");
 ObjC.bindFunction("LSSharedFileListCreate", ["void*", ["void*", "void*", "void*"]]);
 ObjC.bindFunction("LSSharedFileListCopySnapshot", ["id", ["void*", "void*"]]);
 ObjC.bindFunction("LSSharedFileListItemCopyResolvedURL", ["id", ["id", "unsigned int", "void*"]]);
+ObjC.bindFunction("LSSharedFileListItemCopyDisplayName", ["id", ["id"]]);
 ObjC.bindFunction("LSSharedFileListItemRemove", ["int", ["void*", "id"]]);
 ObjC.bindFunction("LSSharedFileListInsertItemURL", ["void*", ["void*", "void*", "void*", "void*", "id", "void*", "void*"]]);
 function run(argv) {
@@ -366,7 +376,9 @@ function run(argv) {
   for (let i = 0; i < items.count; i++) {
     const item = items.objectAtIndex(i);
     const url = $.LSSharedFileListItemCopyResolvedURL(item, 3, null); // no prompts, no mounting
-    if (url.isNil() || ObjC.unwrap(url.path) !== argv[1]) continue;
+    // An unmounted drive leads nowhere; then only its name tells.
+    const name = ObjC.unwrap($.LSSharedFileListItemCopyDisplayName(item));
+    if (url.isNil() ? name !== argv[1].split("/").pop() : ObjC.unwrap(url.path) !== argv[1]) continue;
     if (argv[0] === "on") found = true; else $.LSSharedFileListItemRemove(list, item);
   }
   if (argv[0] === "on" && !found)

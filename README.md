@@ -42,7 +42,15 @@ Signing in adds cdx actions to your file manager: free up space, keep on this de
 
 - **GNOME Files**: under *cdx* if `nautilus-python` is installed, otherwise under *Scripts*.
 - **Dolphin, Nemo and Caja**: in the right-click menu.
-- **Finder**: under *Quick Actions* or *Services*.
+- **Finder**: in the right-click menu when Cloud-Drive-X is installed, otherwise under *Quick Actions* or *Services*.
+
+## Markers
+
+Files and folders show whether they are online only, on this device or always kept.
+
+- **Finder**: when Cloud-Drive-X is installed. Drives then appear under *Locations*.
+- **GNOME Files, Nemo and Caja**: with `nautilus-python`, `nemo-python` or `python-caja` installed. Restart the file manager once after signing in.
+- **Dolphin**: not yet. Use `cdx ls` or Cloud-Drive-X.
 
 ## Safety
 

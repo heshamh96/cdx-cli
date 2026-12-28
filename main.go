@@ -78,11 +78,13 @@ func target(s string) (string, string, error) {
 		return "", "", err
 	}
 	for _, a := range st.Accounts {
-		if r, err := filepath.Rel(a.Mountpoint, abs); err == nil && r != ".." && !strings.HasPrefix(r, "../") {
-			if r == "." {
-				r = ""
+		for _, root := range []string{a.Mountpoint, a.Native} {
+			if r, err := filepath.Rel(root, abs); root != "" && err == nil && r != ".." && !strings.HasPrefix(r, "../") {
+				if r == "." {
+					r = ""
+				}
+				return a.Name, filepath.ToSlash(r), nil
 			}
-			return a.Name, filepath.ToSlash(r), nil
 		}
 	}
 	return "", "", fmt.Errorf("%q is not in a cdx drive; use account:path or a path inside a drive folder", s)
@@ -208,6 +210,13 @@ func newRoot() *cobra.Command {
 		}
 		if err := service.Autostart(n, false); err != nil {
 			return err
+		}
+		if st, err := state.Load(); err == nil {
+			if a, err := st.Get(n); err == nil {
+				if err := drive.Forget(a); err != nil {
+					return err
+				}
+			}
 		}
 		config.DeleteRemote(n)
 		err := state.Update(func(s *state.State) error {

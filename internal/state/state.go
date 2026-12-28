@@ -25,7 +25,8 @@ type Account struct {
 	Provider   string   `json:"provider"`
 	Email      string   `json:"email"`
 	Mountpoint string   `json:"mountpoint"`
-	CacheLimit int64    `json:"cacheLimit"` // bytes, 0 = unlimited
+	Native     string   `json:"native,omitempty"` // where Finder's Locations keeps it; Mountpoint links there
+	CacheLimit int64    `json:"cacheLimit"`       // bytes, 0 = unlimited
 	Autostart  bool     `json:"autostart"`
 	Kept       []string `json:"kept"`
 	Mirrors    []Mirror `json:"mirrors"`

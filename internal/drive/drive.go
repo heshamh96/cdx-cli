@@ -40,6 +40,7 @@ type Drive struct {
 	vfs     *vfs.VFS
 	cache   *vfscache.Cache
 	mnt     *mountlib.MountPoint
+	native  *native // set instead of the three above on macOS with the app
 	keepMu  sync.Mutex
 	kick    chan struct{}
 	missing map[string]time.Time // kept paths that are gone; guarded by keepMu
@@ -184,6 +185,12 @@ func (d *Drive) attach(v *vfs.VFS) (err error) {
 }
 
 func (d *Drive) Mount(mountpoint, label string) error {
+	if fi, err := os.Lstat(mountpoint); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		_ = os.Remove(mountpoint) // led to the drive under Locations
+	}
+	if err := state.UpdateAccount(d.Name, func(a *state.Account) error { a.Native = ""; return nil }); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(mountpoint, 0o755); err != nil {
 		return fmt.Errorf("mount folder: %w", err)
 	}
@@ -218,9 +225,17 @@ func (d *Drive) Mount(mountpoint, label string) error {
 }
 
 // Wait blocks until the drive is unmounted, including from a file manager.
-func (d *Drive) Wait() error { return <-d.mnt.ErrChan }
+func (d *Drive) Wait() error {
+	if d.native != nil {
+		select {} // it stays in Finder until cdx stops
+	}
+	return <-d.mnt.ErrChan
+}
 
 func (d *Drive) Unmount() error {
+	if d.native != nil {
+		return d.native.close()
+	}
 	d.vfs.WaitForWriters(30 * time.Second)
 	return d.mnt.Unmount()
 }
@@ -295,6 +310,10 @@ func (d *Drive) dirStatus(p string, kept bool) string {
 }
 
 func (d *Drive) List(p string) ([]Entry, error) {
+	if d.native != nil {
+		out, err := d.native.list(context.Background(), p)
+		return sorted(out), err
+	}
 	a, err := d.account()
 	if err != nil {
 		return nil, err
@@ -323,13 +342,30 @@ func (d *Drive) List(p string) ([]Entry, error) {
 		}
 		out = append(out, e)
 	}
+	return sorted(out), nil
+}
+
+func sorted(out []Entry) []Entry {
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Dir != out[j].Dir {
 			return out[i].Dir
 		}
 		return strings.ToLower(out[i].Path) < strings.ToLower(out[j].Path)
 	})
-	return out, nil
+	return out
+}
+
+func (d *Drive) exists(p string) error {
+	var err error
+	if d.native != nil {
+		_, err = d.native.lookup(context.Background(), p)
+	} else {
+		_, err = d.vfs.Stat(p)
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", p, err)
+	}
+	return nil
 }
 
 func (d *Drive) account() (*state.Account, error) {
@@ -359,8 +395,8 @@ func (d *Drive) evict(p string, until time.Time) (bool, int64) {
 
 // Free removes local copies under p. The online files are not touched.
 func (d *Drive) Free(p string) (*FreeResult, error) {
-	if _, err := d.vfs.Stat(p); err != nil {
-		return nil, fmt.Errorf("%s: %w", p, err)
+	if err := d.exists(p); err != nil {
+		return nil, err
 	}
 	d.keepMu.Lock()
 	defer d.keepMu.Unlock()
@@ -382,6 +418,9 @@ func (d *Drive) Free(p string) (*FreeResult, error) {
 		return nil, err
 	}
 	r := &FreeResult{Skipped: []string{}}
+	if d.native != nil {
+		return r, d.native.free(p, r)
+	}
 	files := []string{}
 	d.walkCache(p, func(f string, _ *meta) { files = append(files, f) })
 	until := time.Now().Add(graceWait)
@@ -397,8 +436,8 @@ func (d *Drive) Free(p string) (*FreeResult, error) {
 }
 
 func (d *Drive) Keep(p string) error {
-	if _, err := d.vfs.Stat(p); err != nil {
-		return fmt.Errorf("%s: %w", p, err)
+	if err := d.exists(p); err != nil {
+		return err
 	}
 	err := state.UpdateAccount(d.Name, func(a *state.Account) error {
 		if a.IsKept(p) {
@@ -413,12 +452,15 @@ func (d *Drive) Keep(p string) error {
 		a.Kept = left
 		return nil
 	})
+	if d.native != nil && err == nil {
+		d.native.touch(p)
+	}
 	d.Kick()
 	return err
 }
 
 func (d *Drive) Unkeep(p string) error {
-	return state.UpdateAccount(d.Name, func(a *state.Account) error {
+	err := state.UpdateAccount(d.Name, func(a *state.Account) error {
 		for i, k := range a.Kept {
 			if k == p {
 				a.Kept = append(a.Kept[:i], a.Kept[i+1:]...)
@@ -427,10 +469,20 @@ func (d *Drive) Unkeep(p string) error {
 		}
 		return fmt.Errorf("%q was not marked to be kept", p)
 	})
+	if d.native != nil && err == nil {
+		d.native.touch(p)
+	}
+	return err
 }
 
 // Refresh forgets cached folder listings after files were added online.
-func (d *Drive) Refresh() { d.vfs.FlushDirCache() }
+func (d *Drive) Refresh() {
+	if d.native != nil {
+		d.native.refreshAll()
+		return
+	}
+	d.vfs.FlushDirCache()
+}
 
 func (d *Drive) Kick() {
 	select {
@@ -538,6 +590,9 @@ func (d *Drive) maintain(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if d.native != nil {
+		return d.native.maintain(ctx, a)
+	}
 	var errs []error
 	for _, k := range a.Kept {
 		err := d.download(ctx, k)
@@ -558,6 +613,9 @@ func (d *Drive) maintain(ctx context.Context) error {
 
 // Run keeps files, limits and mirrors up to date until ctx ends.
 func (d *Drive) Run(ctx context.Context) {
+	if d.native != nil {
+		go d.native.watch(ctx)
+	}
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
@@ -576,14 +634,19 @@ func (d *Drive) Run(ctx context.Context) {
 }
 
 func (d *Drive) Status() *Status {
-	s := &Status{Name: d.Name, Mountpoint: d.mnt.MountPoint}
-	s.Total, s.Used, _ = d.vfs.Statfs()
-	d.walkCache("", func(_ string, m *meta) {
-		s.Local += m.present()
-		if m.Dirty {
-			s.Uploading++
-		}
-	})
+	s := &Status{Name: d.Name}
+	if d.native != nil {
+		d.native.fill(context.Background(), s)
+	} else {
+		s.Mountpoint = d.mnt.MountPoint
+		s.Total, s.Used, _ = d.vfs.Statfs()
+		d.walkCache("", func(_ string, m *meta) {
+			s.Local += m.present()
+			if m.Dirty {
+				s.Uploading++
+			}
+		})
+	}
 	d.mu.Lock()
 	s.Activity, s.Error = d.busy, d.lastErr
 	d.mu.Unlock()

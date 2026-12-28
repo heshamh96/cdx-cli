@@ -21,6 +21,9 @@ func menuOn() error {
 	if err != nil {
 		return err
 	}
+	if drive.Helper() != "" {
+		return menu.Off(h) // Finder gets them from the app
+	}
 	cmd, err := service.HostCommand()
 	if err != nil {
 		return err
@@ -39,7 +42,9 @@ func menuCmd() *cobra.Command {
 		case "on":
 			err = menuOn()
 		case "off":
-			err = menu.Off(h)
+			if err = menu.Off(h); err == nil && drive.Helper() != "" {
+				err = errors.New("on this Mac the actions are part of the drive and can't be turned off")
+			}
 		case "status":
 		default:
 			err = errors.New("use on, off or status")
@@ -47,7 +52,7 @@ func menuCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		on := menu.Installed(h)
+		on := menu.Installed(h) || drive.Helper() != ""
 		word := map[bool]string{true: "on", false: "off"}[on]
 		return say(map[string]bool{"menu": on}, "Right-click actions are %s", word)
 	}}

@@ -2,6 +2,7 @@
 package menu
 
 import (
+	_ "embed"
 	"errors"
 	"fmt"
 	"os"
@@ -30,6 +31,18 @@ func shell(cmd []string, id string) string {
 	return strings.Join(q, " ") + " menu run " + id + " \"$@\""
 }
 
+//go:embed markers.py
+var markers string
+
+// icons are the markers' pictures: a cloud, a check, a filled check when kept, and an arrow.
+var icons = map[string]string{
+	"online":    `<circle cx="8" cy="8" r="8" fill="#fff"/><path d="M4.6 11.5a2.3 2.3 0 0 1-.2-4.6 3.4 3.4 0 0 1 6.6-.5 2.6 2.6 0 0 1 .3 5.1z" fill="none" stroke="#1a73e8" stroke-width="1.4"/>`,
+	"partial":   `<circle cx="8" cy="8" r="8" fill="#fff"/><path d="M4.6 11.5a2.3 2.3 0 0 1-.2-4.6 3.4 3.4 0 0 1 6.6-.5 2.6 2.6 0 0 1 .3 5.1z" fill="#1a73e8"/>`,
+	"local":     `<circle cx="8" cy="8" r="7.5" fill="#fff" stroke="#1e8e3e"/><path d="M4.5 8.3 7 10.8l4.6-5" fill="none" stroke="#1e8e3e" stroke-width="1.8"/>`,
+	"kept":      `<circle cx="8" cy="8" r="8" fill="#1e8e3e"/><path d="M4.5 8.3 7 10.8l4.6-5" fill="none" stroke="#fff" stroke-width="1.8"/>`,
+	"uploading": `<circle cx="8" cy="8" r="8" fill="#1a73e8"/><path d="M8 12V4.5M4.8 7.6 8 4.4l3.2 3.2" fill="none" stroke="#fff" stroke-width="1.6"/>`,
+}
+
 type file struct {
 	path, body string
 	mode       os.FileMode
@@ -53,6 +66,13 @@ func files(home string, cmd []string, nautilusPython bool) []file {
 	at := func(p ...string) []string { return append(append([]string{}, share...), p...) }
 	if nautilusPython {
 		add(0o644, nautilusExtension(cmd), at("nautilus-python", "extensions", "cdx.py")...)
+	}
+	// Each file manager loads these only if its Python support is installed.
+	for dir, fm := range map[string]string{"nautilus-python": "Nautilus", "nemo-python": "Nemo", "caja-python": "Caja"} {
+		add(0o644, strings.ReplaceAll(markers, "@FM@", fm), at(dir, "extensions", "cdx_markers.py")...)
+	}
+	for name, body := range icons {
+		add(0o644, `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">`+body+"</svg>\n", at("icons", "hicolor", "scalable", "emblems", "emblem-cdx-"+name+".svg")...)
 	}
 	kde := "[Desktop Entry]\nType=Service\nMimeType=all/all;\nX-KDE-Submenu=cdx\nX-KDE-ServiceTypes=KonqPopupMenu/Plugin\nActions="
 	var kdeActions string
