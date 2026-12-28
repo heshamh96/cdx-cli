@@ -123,7 +123,7 @@ func handler(d *drive.Drive, stop func()) http.Handler {
 	}
 	ok := map[string]bool{"ok": true}
 	on("GET /status", func(*http.Request, string) (any, error) { return d.Status(), nil })
-	on("GET /ls", func(_ *http.Request, p string) (any, error) { return d.List(p) })
+	on("GET /ls", func(_ *http.Request, p string) (any, error) { return d.ListSizes(p) })
 	on("POST /free", func(_ *http.Request, p string) (any, error) { return d.Free(p) })
 	on("GET /exists", func(_ *http.Request, p string) (any, error) { return ok, d.Exists(p) })
 	on("POST /delete", func(r *http.Request, p string) (any, error) { return ok, d.Delete(r.Context(), p) })

@@ -49,10 +49,13 @@ type native struct {
 	turn    int                  // changes with local
 	told    int64                // last change macOS asked for; under the index lock
 	asked   map[string]time.Time // downloads macOS was asked for
-	busy    map[string]int       // uploads in progress
-	pending int                  // changes macOS has yet to hand over
-	stale   queue                // folders that changed online
-	all     queue                // every folder, after a start
+	due     map[string]time.Time // those not over yet, and when to give up on them
+	later   map[string]int       // files to ask for when some are over, by what the user wanted
+	feeding sync.Mutex
+	busy    map[string]int // uploads in progress
+	pending int            // changes macOS has yet to hand over
+	stale   queue          // folders that changed online
+	all     queue          // every folder, after a start
 }
 
 const appHelper = "/Applications/Cloud-Drive-X.app/Contents/MacOS/cdx-files"
@@ -221,7 +224,7 @@ func (d *Drive) Attach(helper string, a *state.Account, label string) (ok bool, 
 	if err != nil {
 		return false, err
 	}
-	n := &native{d: d, helper: helper, idx: idx, local: map[string]time.Time{}, asked: map[string]time.Time{}, busy: map[string]int{}, leave: map[string]bool{}, stale: newQueue(), all: newQueue(), look: make(chan struct{}, 1)}
+	n := &native{d: d, helper: helper, idx: idx, local: map[string]time.Time{}, asked: map[string]time.Time{}, due: map[string]time.Time{}, later: map[string]int{}, busy: map[string]int{}, leave: map[string]bool{}, stale: newQueue(), all: newQueue(), look: make(chan struct{}, 1)}
 	n.path, err = runHelper(helper, "add", a.Name, label)
 	if err != nil && strings.Contains(err.Error(), "NSFileProviderErrorDomain -2001") {
 		// macOS sometimes loses track of the app when it is replaced.
@@ -752,6 +755,7 @@ func (n *native) evict(ids []string) (map[string]bool, error) {
 			delete(n.local, id)
 			n.turn++
 			delete(n.asked, id)
+			delete(n.due, id)
 		}
 		n.mu.Unlock()
 	}
@@ -918,8 +922,104 @@ func (n *native) bring(ctx context.Context, p string) error {
 	return n.ask(ctx, p, ids)
 }
 
+// spare is how many files more than may be downloaded at once macOS is asked
+// for, so that the next ones are ready. It is not asked for all: it hands over
+// a limited number, and a file that somebody opens must not wait for the rest.
+const spare = 8
+
+// room is how many files macOS can be asked for now. Callers hold the lock.
+func (n *native) room(atOnce int) int {
+	now := time.Now()
+	for id, until := range n.due {
+		if _, ok := n.local[id]; ok || until.Before(now) {
+			delete(n.due, id)
+		}
+	}
+	return atOnce + spare - len(n.due)
+}
+
+// feed asks for more after some downloads are over.
+func (n *native) feed(ctx context.Context) {
+	if !n.feeding.TryLock() {
+		return
+	}
+	defer n.feeding.Unlock()
+	st, err := state.Load()
+	if err != nil {
+		return
+	}
+	n.mu.Lock()
+	var ps []string
+	if n.room(st.AtOnce()) >= spare-2 {
+		ps = slices.Sorted(maps.Keys(n.later))
+	}
+	n.mu.Unlock()
+	w, done, ok := n.d.unpaused(ctx)
+	defer done()
+	for _, p := range ps {
+		if !ok {
+			return
+		}
+		err := n.bring(w, p)
+		if errors.Is(err, os.ErrNotExist) {
+			n.mu.Lock()
+			delete(n.later, p)
+			n.mu.Unlock()
+		} else if err != nil && !halted(err) && w.Err() == nil {
+			fs.Errorf(nil, "cdx: downloading %s: %v", p, err)
+		}
+	}
+}
+
+// now picks what to ask for now from ids, and leaves the rest for later.
+func (n *native) now(p string, ids []string) (some []string, err error) {
+	st, err := state.Load()
+	if err != nil {
+		return nil, err
+	}
+	dir := map[string]bool{}
+	n.idx.mu.Lock()
+	for _, id := range ids {
+		k := n.idx.get(id)
+		dir[id] = k != nil && k.Dir
+	}
+	n.idx.mu.Unlock()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	room, left := n.room(st.AtOnce()), 0
+	for _, id := range ids {
+		if _, on := n.due[id]; dir[id] {
+			if left == 0 {
+				some = append(some, id)
+			}
+		} else if !on && room > 0 {
+			room--
+			some = append(some, id)
+			n.due[id] = time.Now().Add(5 * time.Minute)
+		} else if !on {
+			left++
+		}
+	}
+	if left > 0 {
+		n.later[p] = left
+	} else {
+		delete(n.later, p)
+	}
+	return some, nil
+}
+
 // ask lets macOS download items, as long as p is wanted.
 func (n *native) ask(ctx context.Context, p string, ids []string) error {
+	if a, err := n.d.account(); err != nil || !a.IsWanted(p) {
+		n.mu.Lock()
+		delete(n.later, p)
+		n.mu.Unlock()
+		return err
+	}
+	ids, err := n.now(p, ids)
+	if err != nil {
+		return err
+	}
 	for len(ids) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1269,7 +1369,22 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
 	n.mu.Lock()
 	_, asked := n.asked[k.ID]
 	n.mu.Unlock()
-	ctx, end, err := n.d.fetching(r.Context(), p, k.Size, asked || q.Get("auto") == "1" || a.IsWanted(p))
+	auto := asked || q.Get("auto") == "1" || a.IsWanted(p)
+	defer func() {
+		n.mu.Lock()
+		delete(n.due, k.ID)
+		more := len(n.later) > 0
+		n.mu.Unlock()
+		if more {
+			n.d.mu.Lock()
+			ctx := n.d.running
+			n.d.mu.Unlock()
+			if ctx != nil {
+				go n.feed(ctx)
+			}
+		}
+	}()
+	ctx, end, err := n.d.fetching(r.Context(), p, k.Size, auto)
 	if err != nil {
 		return err
 	}
@@ -1296,6 +1411,19 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
 			panic(http.ErrAbortHandler)
 		}
 	}()
+	if auto {
+		n.mu.Lock()
+		if _, ok := n.due[k.ID]; ok {
+			n.due[k.ID] = time.Now().Add(1000 * time.Hour) // over when this ends
+		}
+		n.mu.Unlock()
+		leave, err := n.d.turn(ctx, p)
+		if err != nil {
+			return err
+		}
+		defer leave()
+		began = time.Now()
+	}
 	hctx, over := n.hurry.begin(ctx)
 	defer over()
 	o, k, err := n.stat(hctx, k)

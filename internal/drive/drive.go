@@ -40,6 +40,7 @@ const (
 )
 
 type Drive struct {
+	sizes   sizes
 	track   tracker
 	meter   meter
 	metered bool
@@ -825,6 +826,29 @@ func (d *Drive) set(activity string, err error) {
 	}
 }
 
+// each runs fn for a few of ps at the same time.
+func (d *Drive) each(ctx context.Context, ps []string, fn func(context.Context, string) error) error {
+	st, err := state.Load()
+	if err != nil {
+		return err
+	}
+	errs := make([]error, len(ps))
+	slot := make(chan struct{}, st.AtOnce())
+	var g sync.WaitGroup
+	for i, p := range ps {
+		slot <- struct{}{}
+		if errs[i] = ctx.Err(); errs[i] != nil {
+			break
+		}
+		g.Go(func() {
+			defer func() { <-slot }()
+			errs[i] = fn(ctx, p)
+		})
+	}
+	g.Wait()
+	return errors.Join(errs...)
+}
+
 // download makes every file under p fully local, skipping current ones.
 func (d *Drive) download(ctx context.Context, p string) error {
 	n, err := d.vfs.Stat(p)
@@ -836,16 +860,11 @@ func (d *Drive) download(ctx context.Context, p string) error {
 		if err != nil {
 			return err
 		}
-		var errs []error
+		var ps []string
 		for _, i := range infos {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err := d.download(ctx, path.Join(p, i.Name())); err != nil {
-				errs = append(errs, err)
-			}
+			ps = append(ps, path.Join(p, i.Name()))
 		}
-		return errors.Join(errs...)
+		return d.each(ctx, ps, d.download)
 	}
 	if m := d.meta(p); m != nil {
 		// Google Docs have no size online, so only their date can be compared.
@@ -867,6 +886,11 @@ func (d *Drive) download(ctx context.Context, p string) error {
 	if err != nil {
 		return err // paused, cancelled or on its way already
 	}
+	leave, err := d.turn(w, p)
+	if err != nil {
+		return end(d.have(p), err)
+	}
+	defer leave()
 	h, err := d.vfs.OpenFile(p, os.O_RDONLY, 0)
 	if err != nil {
 		return end(0, err)
@@ -933,8 +957,11 @@ func (d *Drive) maintain(ctx context.Context) error {
 		d.whole = whole
 		d.mu.Unlock()
 	}()
-	for _, k := range slices.Concat(a.Kept, a.Fetch) {
+	var mu sync.Mutex
+	_ = d.each(ctx, slices.Concat(a.Kept, a.Fetch), func(ctx context.Context, k string) error {
 		err := d.download(ctx, k)
+		mu.Lock()
+		defer mu.Unlock()
 		if err == nil && ctx.Err() == nil {
 			whole[k] = true
 			if slices.Contains(a.Fetch, k) {
@@ -942,19 +969,20 @@ func (d *Drive) maintain(ctx context.Context) error {
 			}
 		}
 		if halted(err) {
-			continue
+			return nil
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			if _, err := d.vfs.Stat(k); errors.Is(err, os.ErrNotExist) {
 				d.dropMissing(k)
-				continue
+				return nil
 			}
 		}
 		delete(d.missing, k)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("downloading %s: %w", k, err))
 		}
-	}
+		return nil
+	})
 	d.enforceLimit(a)
 	return errors.Join(errs...)
 }
@@ -984,6 +1012,7 @@ func (d *Drive) Run(ctx context.Context) {
 		go d.native.watch(ctx)
 	}
 	go d.watchPause(ctx)
+	go Throttle(ctx, d.moving)
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {

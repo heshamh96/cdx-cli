@@ -183,7 +183,10 @@ func (d *Drive) Activity() *Activity {
 	a.Recent = a.Recent[:min(len(a.Recent), recentMax)]
 	if d.native != nil {
 		d.native.mu.Lock()
-		a.Waiting = max(0, d.native.pending-len(d.native.busy))
+		a.Waiting += max(0, d.native.pending-len(d.native.busy))
+		for _, n := range d.native.later {
+			a.Waiting += n
+		}
 		d.native.mu.Unlock()
 	}
 	d.mu.Lock()

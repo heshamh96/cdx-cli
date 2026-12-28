@@ -29,6 +29,7 @@ type fetch struct {
 	size      int64
 	cancel    context.CancelFunc
 	auto      bool // only because it is kept
+	waiting   bool // for its turn
 	cancelled bool // by the user
 }
 
@@ -76,6 +77,23 @@ func (d *Drive) fetching(ctx context.Context, p string, size int64, auto bool) (
 		}
 		return err
 	}, nil
+}
+
+// turn waits until a download that nobody waits for may begin. Files that are
+// opened go first, and don't.
+func (d *Drive) turn(ctx context.Context, p string) (leave func(), err error) {
+	wait := func(on bool) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for _, f := range d.fetches.live {
+			if f.path == p {
+				f.waiting = on
+			}
+		}
+	}
+	wait(true)
+	defer wait(false)
+	return place(ctx)
 }
 
 // keepHeld remembers a download for after the pause. Callers hold the lock.
@@ -196,7 +214,7 @@ func (d *Drive) Cancel(p string) error {
 func (d *Drive) describeFetches(a *Activity) {
 	if d.native == nil { // rclone shows a file only once data arrives
 		d.mu.Lock()
-		live := slices.Clone(d.fetches.live)
+		live := slices.DeleteFunc(slices.Clone(d.fetches.live), func(f *fetch) bool { return f.waiting })
 		d.mu.Unlock()
 		for _, f := range live {
 			if !slices.ContainsFunc(a.Transfers, func(o Transfer) bool { return o.Direction == "down" && o.Path == f.path }) {
@@ -206,6 +224,11 @@ func (d *Drive) describeFetches(a *Activity) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	for _, f := range d.fetches.live {
+		if f.waiting {
+			a.Waiting++
+		}
+	}
 	for i, t := range a.Transfers {
 		a.Transfers[i].Cancelable = t.Cancelable || t.Direction == "down" && slices.ContainsFunc(d.fetches.live, func(f *fetch) bool { return f.path == t.Path })
 	}

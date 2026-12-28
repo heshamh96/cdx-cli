@@ -67,6 +67,11 @@ func (d *Drive) syncMirror(ctx context.Context, a *state.Account, m state.Mirror
 	if !m.Ready {
 		opt.Resync, opt.ResyncMode = true, bisync.PreferNewer
 	}
+	if st, err := state.Load(); err == nil {
+		var ci *fs.ConfigInfo
+		ctx, ci = fs.AddConfig(ctx)
+		ci.Transfers = st.AtOnce()
+	}
 	if err := bisync.Bisync(ctx, remote, local, opt); err != nil {
 		return err
 	}

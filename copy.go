@@ -161,6 +161,11 @@ func copyTo(ctx context.Context, from, into string, recursive, overwrite, progre
 	// Files already copied are skipped, so an interrupted copy can be repeated.
 	// A different file with the same name is an error unless overwriting.
 	ci.Immutable = !overwrite
+	if st, err := state.Load(); err == nil {
+		ci.Transfers = st.AtOnce()
+	}
+	fs.GetConfig(context.Background()).LogLevel = fs.LogLevelError // our own messages are enough
+	go drive.Throttle(ctx, func() (down, up bool) { return true, true })
 	ci.LowLevelRetries = 300 // rides out about ten minutes without a connection
 	stats := accounting.Stats(ctx)
 	if progress {

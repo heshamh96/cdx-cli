@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -311,18 +312,21 @@ func newRoot() *cobra.Command {
 		if asJSON {
 			return say(es, "")
 		}
-		rows := [][]string{}
+		rows, unknown := [][]string{}, false
 		for _, e := range es {
 			k, s := "", size(e.Size)
 			if e.Kept {
 				k = "kept"
 			}
-			if e.Dir {
-				s = "-"
+			if e.Dir && e.Size < 0 {
+				s, unknown = "...", true
 			}
 			rows = append(rows, []string{e.Status, k, s, e.ModTime.Format("2006-01-02 15:04"), e.Path})
 		}
 		table(rows)
+		if unknown {
+			fmt.Println("\nSizes with ... are still being added up. Run this again in a moment.")
+		}
 		return nil
 	})
 	free := pathCmd("free", "Free up space: remove local copies, keep files online", func(n, p string) error {
@@ -498,6 +502,59 @@ func newRoot() *cobra.Command {
 		_ = service.Call(args[0], "POST", "/sync", "", nil)
 		return say(map[string]int64{"cacheLimit": int64(n)}, "Limit for %s is now %s", args[0], args[1])
 	}}
+	parallel := &cobra.Command{Use: "parallel [number]", Short: "How many files are downloaded at the same time", Args: cobra.MaximumNArgs(1), RunE: func(_ *cobra.Command, args []string) error {
+		if len(args) > 0 {
+			n, err := strconv.Atoi(args[0])
+			if err != nil || n < 1 || n > state.MostParallel {
+				return fmt.Errorf("use a number from 1 to %d", state.MostParallel)
+			}
+			if err := state.Update(func(s *state.State) error { s.Parallel = n; return nil }); err != nil {
+				return err
+			}
+		}
+		st, err := state.Load()
+		if err != nil {
+			return err
+		}
+		return say(map[string]int{"parallel": st.AtOnce()}, "Files downloaded at the same time: %d", st.AtOnce())
+	}}
+	var maxDown, maxUp string
+	speed := &cobra.Command{Use: "speed", Short: "Limit the internet speed, e.g. --down 2M --up 500K", Long: `Limits how fast cdx downloads and uploads, for all drives together. Give a size
+a second, such as 2M or 500K, or off. Without flags it shows the limits.`, Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
+		rate := func(flag, text string, to *int64) error {
+			if !c.Flags().Changed(flag) {
+				return nil
+			}
+			var n fs.SizeSuffix
+			if text != "off" {
+				if err := n.Set(text); err != nil || n < 50<<10 {
+					return fmt.Errorf("%q is not a speed of at least 50K, such as 2M, or off", text)
+				}
+			}
+			*to = int64(n)
+			return nil
+		}
+		if maxDown != "" || maxUp != "" {
+			if err := state.Update(func(s *state.State) error {
+				return errors.Join(rate("down", maxDown, &s.MaxDown), rate("up", maxUp, &s.MaxUp))
+			}); err != nil {
+				return err
+			}
+		}
+		st, err := state.Load()
+		if err != nil {
+			return err
+		}
+		word := func(n int64) string {
+			if n == 0 {
+				return "no limit"
+			}
+			return size(n) + " a second"
+		}
+		return say(map[string]int64{"down": st.MaxDown, "up": st.MaxUp}, "Downloads: %s\nUploads: %s", word(st.MaxDown), word(st.MaxUp))
+	}}
+	speed.Flags().StringVar(&maxDown, "down", "", "for downloads, such as 2M, or off")
+	speed.Flags().StringVar(&maxUp, "up", "", "for uploads, such as 500K, or off")
 	auto := &cobra.Command{Use: "autostart <account> <on|off>", Short: "Start a drive when you log in", Args: cobra.ExactArgs(2), RunE: func(_ *cobra.Command, args []string) error {
 		if args[1] != "on" && args[1] != "off" {
 			return errors.New("use on or off")
@@ -564,6 +621,6 @@ func newRoot() *cobra.Command {
 		pathCmd("download", "Make a file or folder available offline", download("/download", "%s is being downloaded")),
 		pathCmd("keep", "Always keep a file or folder on this device", download("/keep", "%s will stay on this device")),
 		pathCmd("unkeep", "Stop always keeping a file or folder", simple("/unkeep", "%s may now be removed locally when space is needed")),
-		link, del, cp, migrateCmd(), menuCmd(), mirror, limit, auto, open, serve)
+		link, del, cp, migrateCmd(), menuCmd(), mirror, limit, parallel, speed, auto, open, serve)
 	return root
 }

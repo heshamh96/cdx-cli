@@ -26,6 +26,8 @@ cdx open google:notes.pdf    # open a file, downloading it if needed
 cdx cancel google:big.mov   # end a download; the file stays online
 cdx delete google:old.pdf   # delete here and online; asks first
 cdx limit google 20G        # least recently used files are freed above this
+cdx parallel 3              # how many files are downloaded at the same time
+cdx speed --down 2M --up 500K   # the most syncing may use, a second; off = no limit
 cdx mirror add onedrive:Docs ~/Docs-offline
 cdx copy google:report.pdf onedrive:Work      # between drives
 cdx copy -r google:Photos onedrive:Backup     # a whole folder

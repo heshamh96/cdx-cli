@@ -39,6 +39,23 @@ type Account struct {
 
 type State struct {
 	Accounts []*Account `json:"accounts"`
+	// For all drives together.
+	Parallel int   `json:"parallel,omitempty"` // files downloaded at once, 0 = usual
+	MaxDown  int64 `json:"maxDown,omitempty"`  // bytes a second, 0 = no limit
+	MaxUp    int64 `json:"maxUp,omitempty"`
+}
+
+const (
+	usualParallel = 3
+	MostParallel  = 10
+)
+
+// AtOnce is how many files may be downloaded at the same time.
+func (s *State) AtOnce() int {
+	if s.Parallel < 1 {
+		return usualParallel
+	}
+	return min(s.Parallel, MostParallel)
 }
 
 // Home does not follow XDG_CONFIG_HOME: inside Flatpak that is private to each

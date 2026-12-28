@@ -31,7 +31,6 @@ import (
 )
 
 const (
-	atOnce    = 4        // files on their way at the same time
 	smallFile = 4 << 20  // sent whole from memory; not worth continuing halfway
 	docMax    = 64 << 20 // Google exports at most 10 MB
 	giveUp    = 12       // tries of one file while the cloud answers with errors
@@ -689,10 +688,18 @@ func (m *move) pass(parent context.Context, files []moving) (again, clash []movi
 	work := make(chan moving)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	atOnce := 1
+	if st, e := state.Load(); e == nil {
+		atOnce = st.AtOnce()
+	}
 	for range atOnce {
 		wg.Go(func() {
 			for f := range work {
-				e := m.one(ctx, f)
+				leave, e := place(ctx)
+				if e == nil {
+					e = m.one(ctx, f)
+					leave()
+				}
 				if e == nil || ctx.Err() != nil {
 					continue
 				}
