@@ -29,6 +29,7 @@ import (
 	"github.com/rclone/rclone/vfs/vfscommon"
 
 	"github.com/heshamh96/cdx-cli/internal/state"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -74,6 +75,7 @@ type Status struct {
 	Used       int64  `json:"cloudUsed"`
 	Total      int64  `json:"cloudTotal"`
 	Local      int64  `json:"localUsed"`
+	DiskFree   int64  `json:"diskFree"`  // on this device
 	Uploading  int    `json:"uploading"` // changes not online yet
 	Moving     int    `json:"moving"`    // files being sent right now
 	Activity   string `json:"activity"`
@@ -761,8 +763,16 @@ func (d *Drive) Run(ctx context.Context) {
 	}
 }
 
+func diskFree() int64 {
+	var s unix.Statfs_t
+	if unix.Statfs(state.Home(), &s) != nil {
+		return 0
+	}
+	return int64(s.Bavail) * int64(s.Bsize)
+}
+
 func (d *Drive) Status() *Status {
-	s := &Status{Name: d.Name, Version: state.Version}
+	s := &Status{Name: d.Name, Version: state.Version, DiskFree: diskFree()}
 	if d.native != nil {
 		d.native.fill(context.Background(), s)
 	} else {
