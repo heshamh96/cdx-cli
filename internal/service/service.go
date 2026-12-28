@@ -97,6 +97,7 @@ func handler(d *drive.Drive, stop func()) http.Handler {
 	on("POST /keep", func(_ *http.Request, p string) (any, error) { return ok, d.Keep(p) })
 	on("POST /unkeep", func(_ *http.Request, p string) (any, error) { return ok, d.Unkeep(p) })
 	on("POST /sync", func(*http.Request, string) (any, error) { d.Kick(); return ok, nil })
+	on("POST /refresh", func(*http.Request, string) (any, error) { d.Refresh(); return ok, nil })
 	on("POST /link", func(r *http.Request, p string) (any, error) {
 		u, err := d.Link(r.Context(), p)
 		return map[string]string{"url": u}, err
@@ -155,11 +156,17 @@ func Running(name string) bool {
 
 func flatpakID() string { return os.Getenv("FLATPAK_ID") }
 
-// serveCommand is how the host starts a worker. A Flatpak sandbox dies with
-// its main process, so there the worker gets a sandbox of its own.
+// serveCommand starts a worker. A Flatpak sandbox dies with its main process,
+// so there the worker gets a sandbox of its own.
 func serveCommand(name string) ([]string, error) {
+	c, err := HostCommand()
+	return append(c, "serve", name), err
+}
+
+// HostCommand is how the host system starts this cdx.
+func HostCommand() ([]string, error) {
 	if id := flatpakID(); id != "" {
-		return []string{"flatpak", "run", "--command=cdx", id, "serve", name}, nil
+		return []string{"flatpak", "run", "--command=cdx", id}, nil
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -173,10 +180,11 @@ func serveCommand(name string) ([]string, error) {
 			}
 		}
 	}
-	return []string{exe, "serve", name}, nil
+	return []string{exe}, nil
 }
 
-func host(args ...string) *exec.Cmd {
+// Host prepares a command to run outside any Flatpak sandbox.
+func Host(args ...string) *exec.Cmd {
 	if flatpakID() != "" {
 		args = append([]string{"flatpak-spawn", "--host"}, args...)
 	}
@@ -199,7 +207,7 @@ func Up(name string) error {
 		return err
 	}
 	defer log.Close()
-	c := host(args...)
+	c := Host(args...)
 	c.Stdout, c.Stderr = log, log
 	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := c.Start(); err != nil {
@@ -265,14 +273,14 @@ func Autostart(name string, on bool) error {
 	}
 	p := filepath.Join(h, ".config", "systemd", "user", unit(name)+".service")
 	if !on {
-		_ = host("systemctl", "--user", "disable", unit(name)).Run()
+		_ = Host("systemctl", "--user", "disable", unit(name)).Run()
 		return ignoreMissing(os.Remove(p))
 	}
 	if err := write(p, systemdUnit(name, args)); err != nil {
 		return err
 	}
 	for _, a := range [][]string{{"daemon-reload"}, {"enable", unit(name)}} {
-		if out, err := host(append([]string{"systemctl", "--user"}, a...)...).CombinedOutput(); err != nil {
+		if out, err := Host(append([]string{"systemctl", "--user"}, a...)...).CombinedOutput(); err != nil {
 			return fmt.Errorf("systemctl %s: %s", a[0], bytes.TrimSpace(out))
 		}
 	}

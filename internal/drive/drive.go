@@ -357,6 +357,9 @@ func (d *Drive) Unkeep(p string) error {
 	})
 }
 
+// Refresh forgets cached folder listings after files were added online.
+func (d *Drive) Refresh() { d.vfs.FlushDirCache() }
+
 func (d *Drive) Kick() {
 	select {
 	case d.kick <- struct{}{}:

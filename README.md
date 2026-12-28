@@ -22,6 +22,8 @@ cdx free google:Photos      # remove local copies, keep them online
 cdx keep google:Work        # always keep on this device
 cdx limit google 20G        # least recently used files are freed above this
 cdx mirror add onedrive:Docs ~/Docs-offline
+cdx copy google:report.pdf onedrive:Work      # between drives
+cdx copy -r google:Photos onedrive:Backup     # a whole folder
 cdx autostart google on
 ```
 
@@ -34,7 +36,18 @@ Drives are named after the account, so several accounts are easy to tell apart a
 
 Every path can be `account:path` or a real path inside the drive folder. Add `--json` to any command for scripts.
 
+## Right-click menu
+
+Signing in adds cdx actions to your file manager: free up space, keep on this device, copy sharing link, and copy to another drive. Turn them off with `cdx menu off`.
+
+- **GNOME Files**: under *cdx* if `nautilus-python` is installed, otherwise under *Scripts*.
+- **Dolphin, Nemo and Caja**: in the right-click menu.
+- **Finder**: under *Quick Actions* or *Services*.
+
 ## Safety
+
+- `copy` never replaces a different file unless you add `--overwrite`. Repeating an interrupted copy skips what is done.
+- Google Docs, Sheets and Slides are copied as Word, Excel and PowerPoint files.
 
 - `free` never removes a file that is open or not fully uploaded.
 - If a file changes on both sides of a synced folder, both versions are kept.

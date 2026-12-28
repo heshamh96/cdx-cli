@@ -82,6 +82,39 @@ t_mirror() {
   mv "$L" "$L.unplugged"; "$CDX" sync d >/dev/null; sleep 3
   [ -f "$CLOUD/m/b" ] || fail "MISSING LOCAL FOLDER DELETED ONLINE FILES"
 }
+t_copy() {
+  C2="$HOMEDIR/cloud2"; mkdir -p "$C2" "$CLOUD/p/sub"; echo 1 > "$CLOUD/p/1"; echo 2 > "$CLOUD/p/sub/2"; echo f > "$CLOUD/f"; start
+  "$CDX" login local --name e --root "$C2" --folder "$HOMEDIR/two" >/dev/null || fail login2
+  "$CDX" copy d:f e:in >/dev/null || fail "copy file"
+  [ "$(cat "$C2/in/f")" = f ] || fail "file not copied"
+  "$CDX" copy d:p e:in 2>&1 | grep -q "copy -r" || fail "folder without -r"
+  "$CDX" copy -r d:p e:in | grep -q "Copied 2 files" || fail "copy -r"
+  [ "$(cat "$C2/in/p/1" "$C2/in/p/sub/2" | tr -d "\n")" = 12 ] || fail "folder not copied"
+  "$CDX" copy -r d:p e:in | grep -q "Copied 0 files" || fail "repeat should skip"
+  sleep 1.1; echo other > "$C2/in/f"
+  "$CDX" copy d:f e:in 2>&1 | grep -q "overwrite" || fail "no clash warning"
+  [ "$(cat "$C2/in/f")" = other ] || fail "OVERWROTE A DIFFERENT FILE"
+  "$CDX" copy --overwrite d:f e:in >/dev/null; [ "$(cat "$C2/in/f")" = f ] || fail overwrite
+  echo fresh > "$MNT/fresh"; "$CDX" copy "$MNT/fresh" "$HOMEDIR/out" >/dev/null || fail "copy to computer"
+  [ "$(cat "$HOMEDIR/out/fresh")" = fresh ] || fail "missed a new file"
+  ls "$MNT" >/dev/null; "$CDX" copy e:in/f d:new >/dev/null; wait_for 10 '[ -f "$MNT/new/f" ]'
+  "$CDX" copy -r d:p d:p/sub 2>&1 | grep -q "into itself" || fail recursion
+  "$CDX" copy d:f typo:x 2>&1 | grep -q "no account" || fail "typo made a local folder"
+}
+t_menu() {
+  echo hi > "$CLOUD/it's a \"file\".txt"; start; cat "$MNT/"*.txt >/dev/null; sleep 6
+  "$CDX" menu status | grep -q "are on" || fail "sign-in should add the menu"
+  if [ "$(uname)" = Darwin ]; then
+    for w in "$HOME/Library/Services/"*.workflow/Contents/*; do plutil -lint "$w" >/dev/null || fail "bad $w"; done
+    plutil -extract actions.0.action.ActionParameters.COMMAND_STRING raw "$HOME/Library/Services/cdx Free up space.workflow/Contents/document.wflow" > "$HOMEDIR/s" || fail script
+    sh "$HOMEDIR/s" "$MNT/"*.txt | grep -q "Freed 3" || fail "menu action"
+  else
+    "$HOME/.local/share/nautilus/scripts/cdx/Free up space" "$MNT/"*.txt | grep -q "Freed 3" || fail "menu action"
+    [ -f "$HOME/.local/share/kio/servicemenus/cdx.desktop" ] || fail kde
+  fi
+  "$CDX" menu off | grep -q "are off" || fail off
+  [ -z "$(find "$HOME/Library/Services" "$HOME/.local/share" "$HOME/.config/caja" -name "*cdx*" 2>/dev/null)" ] || fail "menu left files behind"
+}
 t_errors() {
   "$CDX" status 2>&1 | grep -q "no accounts yet" || fail "empty status"
   [ "$("$CDX" --json status)" = "[]" ] || fail "json empty"
@@ -101,7 +134,7 @@ run() {
   trap '"$CDX" down d >/dev/null 2>&1' EXIT
   "t_$1"
 }
-tests=${TESTS:-"free open_file write keep limit restart mirror errors"}
+tests=${TESTS:-"free open_file write keep limit restart mirror copy menu errors"}
 for t in $tests; do ( run "$t" ) > "$BASE/$t.log" 2>&1 & eval "p_$t=$!"; done
 bad=0
 for t in $tests; do

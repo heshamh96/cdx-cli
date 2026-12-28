@@ -174,6 +174,10 @@ func newRoot() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		// Right-click actions are part of the drive; never fail a sign-in over them.
+		if err := menuOn(); err != nil && !asJSON {
+			fmt.Fprintln(os.Stderr, "Right-click actions could not be added:", err)
+		}
 		return say(a, "Added %s. Start it with: cdx up %s\nIts folder will be %s", a.Name, a.Name, a.Mountpoint)
 	}}
 	f := li.Flags()
@@ -307,6 +311,21 @@ func newRoot() *cobra.Command {
 		return say(r, "%s", r.URL)
 	})
 
+	var recursive, overwrite bool
+	cp := &cobra.Command{Use: "copy <file or folder> <target folder>", Aliases: []string{"cp"}, Short: "Copy between drives, or to and from this computer", Args: cobra.ExactArgs(2),
+		Example: "  cdx copy google:report.pdf onedrive:Work\n  cdx copy -r google:Photos onedrive:Backup",
+		RunE: func(c *cobra.Command, args []string) error {
+			fi, err := os.Stderr.Stat()
+			tty := err == nil && fi.Mode()&os.ModeCharDevice != 0
+			r, err := copyTo(c.Context(), args[0], args[1], recursive, overwrite, tty && !asJSON)
+			if err != nil {
+				return err
+			}
+			return say(r, "Copied %d files (%s) to %s", r.Files, size(r.Bytes), r.Target)
+		}}
+	cp.Flags().BoolVarP(&recursive, "recursive", "r", false, "copy a folder and everything in it")
+	cp.Flags().BoolVar(&overwrite, "overwrite", false, "replace different files that have the same name")
+
 	mirror := &cobra.Command{Use: "mirror", Short: "Two-way sync a cloud folder with an ordinary local folder"}
 	mirror.AddCommand(
 		&cobra.Command{Use: "add <account:path> <local-folder>", Short: "Start syncing into an empty local folder", Args: cobra.ExactArgs(2), RunE: func(_ *cobra.Command, args []string) error {
@@ -438,6 +457,6 @@ func newRoot() *cobra.Command {
 		each("sync", "Check for work now", "%s is checking", func(n string) error { return service.Call(n, "POST", "/sync", "", nil) }),
 		pathCmd("keep", "Always keep a file or folder on this device", simple("/keep", "%s will stay on this device")),
 		pathCmd("unkeep", "Stop always keeping a file or folder", simple("/unkeep", "%s may now be removed locally when space is needed")),
-		link, mirror, limit, auto, open, serve)
+		link, cp, menuCmd(), mirror, limit, auto, open, serve)
 	return root
 }
