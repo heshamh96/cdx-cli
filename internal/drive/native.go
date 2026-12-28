@@ -42,6 +42,7 @@ type native struct {
 	mu      sync.Mutex
 	local   map[string]time.Time // files on this Mac: when they arrived
 	turn    int                  // changes with local
+	told    int64                // last change macOS asked for; under the index lock
 	asked   map[string]time.Time // downloads macOS was asked for
 	busy    map[string]int       // uploads in progress
 	pending int                  // changes macOS has yet to hand over
@@ -428,10 +429,14 @@ func (n *native) held(k *node, each func(k *node, full bool)) (here, all int) {
 	return here, all
 }
 
-// badges tells macOS when folders become complete on this Mac, or stop being so.
+// badges tells macOS when folders become complete on this Mac, or stop being
+// so. It also repeats itself until macOS has asked for every change: a signal
+// can get lost, and changes found while macOS opened a folder send none.
 func (n *native) badges(ctx context.Context) {
 	var seq int64 = -1
 	turn := -1
+	var next time.Time
+	wait := time.Second
 	for t := time.NewTicker(time.Second); ; {
 		select {
 		case <-ctx.Done():
@@ -454,13 +459,20 @@ func (n *native) badges(ctx context.Context) {
 		}
 		n.mu.Unlock()
 		err := n.idx.save(ks...)
+		news := n.idx.seq != seq
 		seq = n.idx.seq
+		late := seq > n.told
 		n.idx.mu.Unlock()
 		if err != nil {
 			fs.Errorf(nil, "cdx: %v", err)
 		}
-		if len(ks) > 0 {
+		if news {
+			wait, next = time.Second, time.Now().Add(time.Second)
+		}
+		if len(ks) > 0 || late && time.Now().After(next) {
 			n.signal()
+			wait = min(2*wait, 5*time.Minute)
+			next = time.Now().Add(wait)
 		}
 	}
 }
@@ -1067,8 +1079,10 @@ func (n *native) changes(since string) (*page, error) {
 		}
 	}
 	out.Items, out.More = n.items(live...), more
+	n.told = n.idx.seq
 	if more {
-		out.Anchor = anchor(n.idx.epoch, ks[len(ks)-1].Seq)
+		n.told = ks[len(ks)-1].Seq
+		out.Anchor = anchor(n.idx.epoch, n.told)
 	}
 	return out, nil
 }

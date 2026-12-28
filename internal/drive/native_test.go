@@ -32,7 +32,7 @@ func newMac(t *testing.T) *fakeMac {
 	home := t.TempDir()
 	t.Setenv("CDX_HOME", filepath.Join(home, "c"))
 	m := &fakeMac{t: t, cloud: t.TempDir(), helper: filepath.Join(home, "helper")}
-	script := "#!/bin/sh\ncase $1 in add) echo '" + filepath.Join(home, "Locations") + "';; evict|download) echo \"$*\" >> $0.log; shift 2; for i; do echo \"$i\"; done;; esac\n"
+	script := "#!/bin/sh\ncase $1 in add) echo '" + filepath.Join(home, "Locations") + "';; signal) echo s >> $0.signals;; evict|download) echo \"$*\" >> $0.log; shift 2; for i; do echo \"$i\"; done;; esac\n"
 	if err := os.WriteFile(m.helper, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -283,6 +283,25 @@ func TestNativeKeepFree(t *testing.T) {
 	defer stop()
 	go m.d.native.badges(ctx)
 	full(false)
+	put(t, filepath.Join(m.cloud, "late"), "1")
+	log := func() string { b, _ := os.ReadFile(m.helper + ".signals"); return string(b) }
+	for { // Finder catches up
+		if _, err := m.d.native.changes(anchor(m.d.native.idx.epoch, 0)); err != nil {
+			t.Fatal(err)
+		}
+		before := len(log())
+		if time.Sleep(1500 * time.Millisecond); len(log()) == before {
+			break
+		}
+	}
+	before := len(log())
+	m.children("root") // finds the file, as when Finder opens a folder
+	for i := 0; len(log()) == before; i++ {
+		if i > 50 {
+			t.Fatal("macOS was never told")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	m.ok("GET", "/fp/contents", "", "id", s(n["id"]))
 	full(true)
 	m.ok("POST", "/fp/action", `["`+s(x["id"])+`"]`, "name", "link")
