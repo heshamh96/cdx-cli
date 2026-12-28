@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -42,6 +43,37 @@ func menuRefresh() {
 	if h, err := os.UserHomeDir(); err == nil && menu.Installed(h) {
 		if err := menuOn(); err != nil {
 			fmt.Fprintln(os.Stderr, "right-click menu:", err)
+		}
+	}
+}
+
+// filesReload quits GNOME Files if it started before its add-ons were last
+// changed: it keeps running after its windows are closed, and reads them only
+// when it starts. It is left alone while a window is open or it is busy with
+// files, and prints "wait" then. Its list of open windows can't be used: it
+// still names the last one after that is closed.
+const filesReload = `p=$(pgrep -o -x -u "$(id -u)" nautilus) || exit 0
+d=$HOME/.local/share/nautilus-python/extensions
+changed=$(stat -c %Y "$d/cdx.py" "$d/cdx_markers.py" 2>/dev/null | sort -n | tail -1)
+[ -n "$changed" ] || exit 0
+age=$(ps -o etimes= -p "$p") || exit 0
+[ $(($(date +%s) - age)) -lt "$changed" ] || exit 0
+windows=$(gdbus call --session --dest org.gnome.Nautilus --object-path /org/gnome/Nautilus/window --method org.freedesktop.DBus.Introspectable.Introspect 2>/dev/null) || exit 0
+busy=$(gdbus call --session --dest org.gnome.SessionManager --object-path /org/gnome/SessionManager --method org.gnome.SessionManager.IsInhibited 1 2>/dev/null)
+case "$busy$windows" in "(false,)"*'node name="'[0-9]*) echo wait ;; "(false,)"*) nautilus -q 2>/dev/null ;; *) echo wait ;; esac`
+
+// menuReload brings the current menu into a GNOME Files that is running, as
+// soon as that disturbs nobody.
+func menuReload(ctx context.Context) {
+	for runtime.GOOS == "linux" {
+		out, err := service.Host("sh", "-c", filesReload).Output()
+		if err != nil || strings.TrimSpace(string(out)) != "wait" {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
 		}
 	}
 }

@@ -547,8 +547,9 @@ func newRoot() *cobra.Command {
 		}
 		return say(map[string]bool{"ok": true}, "Opened %s", at)
 	}}
-	serve := &cobra.Command{Use: "serve <account>", Short: "Run a drive in the foreground (used by autostart)", Args: cobra.ExactArgs(1), RunE: func(_ *cobra.Command, args []string) error {
+	serve := &cobra.Command{Use: "serve <account>", Short: "Run a drive in the foreground (used by autostart)", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error {
 		menuRefresh()
+		go menuReload(c.Context())
 		drive.Notify = notify
 		return service.Serve(args[0])
 	}}
