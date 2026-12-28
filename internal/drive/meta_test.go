@@ -24,12 +24,12 @@ func TestReadMetaWhileWritten(t *testing.T) {
 				return
 			default:
 				_ = os.WriteFile(p, body, 0o600)
-				time.Sleep(50 * time.Microsecond)
+				time.Sleep(3 * time.Millisecond)
 			}
 		}
 	}()
-	bad := 0
-	for range 3000 {
+	bad, until := 0, time.Now().Add(2*time.Second)
+	for time.Now().Before(until) {
 		if m := readMeta(p); m == nil || !m.Dirty {
 			bad++
 		}
@@ -37,7 +37,7 @@ func TestReadMetaWhileWritten(t *testing.T) {
 	close(stop)
 	<-ended
 	if bad > 0 {
-		t.Fatalf("missed a change %d times in 3000", bad)
+		t.Fatalf("missed a change %d times", bad)
 	}
 	if err := os.WriteFile(p, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)

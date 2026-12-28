@@ -284,7 +284,7 @@ func (d *Drive) roots() (data, metaDir string) {
 
 func readMeta(p string) *meta {
 	// rclone writes it in place, so it can be empty or cut off for a moment.
-	for range 20 {
+	for range 100 {
 		b, err := os.ReadFile(p)
 		if err != nil {
 			return nil
