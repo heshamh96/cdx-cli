@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"reflect"
@@ -16,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -191,6 +193,9 @@ func (d *Drive) Mount(mountpoint, label string) error {
 	if err := state.UpdateAccount(d.Name, func(a *state.Account) error { a.Native = ""; return nil }); err != nil {
 		return err
 	}
+	if _, err := os.Stat(mountpoint); errors.Is(err, syscall.ENOTCONN) {
+		_ = letGo(mountpoint) // left behind when cdx was killed
+	}
 	if err := os.MkdirAll(mountpoint, 0o755); err != nil {
 		return fmt.Errorf("mount folder: %w", err)
 	}
@@ -237,7 +242,24 @@ func (d *Drive) Unmount() error {
 		return d.native.close()
 	}
 	d.vfs.WaitForWriters(30 * time.Second)
-	return d.mnt.Unmount()
+	err := d.mnt.Unmount()
+	if err != nil && runtime.GOOS == "linux" {
+		err = letGo(d.mnt.MountPoint) // open in a file manager or terminal
+	}
+	return err
+}
+
+// letGo takes a mount out of the folder tree even while programs look into it.
+func letGo(mountpoint string) error {
+	var errs []error
+	for _, tool := range []string{"fusermount3", "fusermount"} {
+		out, err := exec.Command(tool, "-u", "-z", mountpoint).CombinedOutput()
+		if err == nil {
+			return nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %w %s", tool, err, strings.TrimSpace(string(out))))
+	}
+	return errors.Join(errs...)
 }
 
 func (d *Drive) roots() (data, metaDir string) {

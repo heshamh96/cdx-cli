@@ -28,8 +28,33 @@ func menuOn() error {
 	if err != nil {
 		return err
 	}
-	np := service.Host("sh", "-c", "ls /usr/lib*/nautilus/extensions-4/libnautilus-python.so /usr/lib/*/nautilus/extensions-4/libnautilus-python.so 2>/dev/null | grep -q .").Run() == nil
-	return menu.On(h, cmd, np)
+	return menu.On(h, cmd, nautilusPython())
+}
+
+func nautilusPython() bool {
+	return service.Host("sh", "-c", "ls /usr/lib*/nautilus/extensions-4/libnautilus-python.so /usr/lib/*/nautilus/extensions-4/libnautilus-python.so 2>/dev/null | grep -q .").Run() == nil
+}
+
+// menuRefresh picks up a new version of cdx, or an add-on installed since.
+func menuRefresh() {
+	if h, err := os.UserHomeDir(); err == nil && menu.Installed(h) {
+		if err := menuOn(); err != nil {
+			fmt.Fprintln(os.Stderr, "right-click menu:", err)
+		}
+	}
+}
+
+// menuHint says what GNOME Files needs before it can show markers.
+func menuHint() string {
+	if runtime.GOOS != "linux" || nautilusPython() || service.Host("sh", "-c", "command -v nautilus").Run() != nil {
+		return ""
+	}
+	for _, p := range [][2]string{{"apt", "sudo apt install python3-nautilus"}, {"dnf", "sudo dnf install nautilus-python"}, {"pacman", "sudo pacman -S python-nautilus"}, {"zypper", "sudo zypper install python3-nautilus"}} {
+		if service.Host("sh", "-c", "command -v "+p[0]).Run() == nil {
+			return "To see which files are online in GNOME Files, run: " + p[1] + " - then: cdx menu on - and restart Files with: nautilus -q"
+		}
+	}
+	return "To see which files are online in GNOME Files, install its Python extension support (nautilus-python)"
 }
 
 func menuCmd() *cobra.Command {
@@ -54,7 +79,15 @@ func menuCmd() *cobra.Command {
 		}
 		on := menu.Installed(h) || drive.Helper() != ""
 		word := map[bool]string{true: "on", false: "off"}[on]
-		return say(map[string]bool{"menu": on}, "Right-click actions are %s", word)
+		hint := ""
+		if on {
+			hint = menuHint()
+		}
+		text := "Right-click actions are " + word
+		if hint != "" {
+			text += "\n" + hint
+		}
+		return say(map[string]any{"menu": on, "hint": hint}, "%s", text)
 	}}
 	c.AddCommand(&cobra.Command{Use: "run <action> <path>...", Hidden: true, Args: cobra.MinimumNArgs(2), RunE: func(c *cobra.Command, args []string) error {
 		msg, err := menuRun(c.Context(), args[0], args[1:])

@@ -405,15 +405,17 @@ func bookmark(a *state.Account, on bool) {
 	}
 	p := filepath.Join(h, ".config", "gtk-3.0", "bookmarks")
 	uri := (&url.URL{Scheme: "file", Path: a.Mountpoint}).String()
-	b, _ := os.ReadFile(p)
+	b, err := os.ReadFile(p)
+	if err != nil || !strings.Contains(string(b), uri) {
+		return
+	}
 	var lines []string
 	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
 		if l != "" && l != uri && !strings.HasPrefix(l, uri+" ") {
 			lines = append(lines, l)
 		}
 	}
-	if on {
-		lines = append(lines, uri+" "+label(a))
-	}
+	// Linux file managers list mounted drives by themselves, so only entries
+	// made by earlier versions are taken out here.
 	_ = write(p, strings.Join(lines, "\n")+"\n")
 }

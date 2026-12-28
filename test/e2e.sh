@@ -130,6 +130,15 @@ t_menu() {
   "$CDX" menu off | grep -q "are off" || fail off
   [ -z "$(find "$HOME/Library/Services" "$HOME/.local/share" "$HOME/.config/caja" -name "*cdx*" 2>/dev/null)" ] || fail "menu left files behind"
 }
+t_busy() {
+  [ "$(uname)" = Linux ] || return 0
+  echo hi > "$CLOUD/a"; start
+  (cd "$MNT" && exec sleep 60) & local p=$!; sleep 0.5
+  "$CDX" down d >/dev/null; mounted "$MNT" && fail "still mounted"
+  "$CDX" up d >/dev/null || fail "could not start after stopping while in use"
+  [ "$(cat "$MNT/a")" = hi ] || fail "unreadable"
+  kill $p
+}
 t_errors() {
   "$CDX" status 2>&1 | grep -q "no accounts yet" || fail "empty status"
   [ "$("$CDX" --json status)" = "[]" ] || fail "json empty"
@@ -149,7 +158,7 @@ run() {
   trap '"$CDX" down d >/dev/null 2>&1' EXIT
   "t_$1"
 }
-tests=${TESTS:-"free open_file write keep rename limit restart mirror copy menu errors"}
+tests=${TESTS:-"free open_file write keep rename limit restart mirror copy menu busy errors"}
 for t in $tests; do ( run "$t" ) > "$BASE/$t.log" 2>&1 & eval "p_$t=$!"; done
 bad=0
 for t in $tests; do

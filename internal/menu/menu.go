@@ -90,11 +90,15 @@ func files(home string, cmd []string, nautilusPython bool) []file {
 	return out
 }
 
+// On adds the actions and markers, or brings them up to date. Several drives
+// may do so at once.
 func On(home string, cmd []string, nautilusPython bool) error {
-	if err := Off(home); err != nil {
-		return err
-	}
+	want := map[string]bool{}
 	for _, f := range files(home, cmd, nautilusPython) {
+		want[f.path] = true
+		if old, err := os.ReadFile(f.path); err == nil && string(old) == f.body {
+			continue
+		}
 		if err := os.MkdirAll(filepath.Dir(f.path), 0o755); err != nil {
 			return err
 		}
@@ -102,13 +106,18 @@ func On(home string, cmd []string, nautilusPython bool) error {
 			return err
 		}
 	}
-	return nil
+	return remove(home, want)
 }
 
-func Off(home string) error {
+func Off(home string) error { return remove(home, nil) }
+
+func remove(home string, except map[string]bool) error {
 	var errs []error
 	for _, np := range []bool{true, false} {
 		for _, f := range files(home, nil, np) {
+			if except[f.path] {
+				continue
+			}
 			if err := os.Remove(f.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 				errs = append(errs, err)
 			}
