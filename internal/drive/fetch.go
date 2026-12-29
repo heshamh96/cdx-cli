@@ -25,6 +25,7 @@ type fetches struct {
 	stopped map[string]time.Time // cancelled by the user
 	resting map[string]rested    // paused by the user, each by itself
 	cut     map[string]Transfer  // broke off, and go on by themselves
+	open    map[string]int       // files that downloads still have open, even ended ones
 }
 
 type fetch struct {
@@ -234,6 +235,40 @@ func (d *Drive) wasCancelled(p string) bool {
 	defer d.mu.Unlock()
 	_, was := d.fetches.stopped[p]
 	return was
+}
+
+// opened notes that a download has p open until closed is called.
+func (d *Drive) opened(p string) (closed func()) {
+	add := func(n int) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.fetches.open == nil {
+			d.fetches.open = map[string]int{}
+		}
+		if d.fetches.open[p] += n; d.fetches.open[p] == 0 {
+			delete(d.fetches.open, p)
+		}
+	}
+	add(1)
+	return func() { add(-1) }
+}
+
+// settle waits until the downloads under p that were ended are really over and
+// have closed their files. One whose connection hangs is hung up on meanwhile.
+func (d *Drive) settle(p string) {
+	busy := func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for o := range d.fetches.open {
+			if state.Under(o, p) {
+				return true
+			}
+		}
+		return slices.ContainsFunc(d.fetches.live, func(f *fetch) bool { return f.cancelled && state.Under(f.path, p) })
+	}
+	for i := 0; i < 100 && busy(); i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func (d *Drive) isFetching(p string) bool {

@@ -20,15 +20,23 @@ import (
 // peek reads an unexported field of a pinned library's struct, and tells
 // whether it is there. TestWire fails if an update of rclone changes one.
 func peek[T any](v any, name string) (out T, ok bool) {
+	p, ok := inside[T](v, name)
+	if ok {
+		out = *p
+	}
+	return out, ok
+}
+
+func inside[T any](v any, name string) (*T, bool) {
 	r := reflect.ValueOf(v)
 	if r.Kind() != reflect.Pointer || r.Elem().Kind() != reflect.Struct {
-		return out, false
+		return nil, false
 	}
 	f := r.Elem().FieldByName(name)
 	if !f.IsValid() || f.Type() != reflect.TypeFor[T]() {
-		return out, false
+		return nil, false
 	}
-	return *(*T)(unsafe.Pointer(f.UnsafeAddr())), true
+	return (*T)(unsafe.Pointer(f.UnsafeAddr())), true
 }
 
 // clients are the connections a cloud's uploads go through.

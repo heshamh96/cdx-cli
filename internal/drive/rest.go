@@ -42,6 +42,17 @@ func (d *Drive) PauseFile(p string) error {
 			found[t.Path] = t
 		}
 	}
+	if _, ok := found[p]; !ok && d.native == nil && !d.isResting(p) { // about to begin, or between two attempts
+		if n, err := d.vfs.Stat(p); err == nil && !n.IsDir() {
+			a, err := d.account()
+			switch here := !d.lacks(p); {
+			case here && !d.isFetching(p):
+				return nil // it was complete before the click
+			case !here && err == nil && a.IsWanted(p):
+				found[p] = Transfer{Path: p, Direction: "down", Size: n.Size(), Done: d.have(p)}
+			}
+		}
+	}
 	d.mu.Lock()
 	for _, f := range d.fetches.live { // also those that wait for their turn
 		if _, ok := found[f.path]; !ok && state.Under(f.path, p) {

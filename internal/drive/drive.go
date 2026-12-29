@@ -686,6 +686,7 @@ func (d *Drive) Free(p string) (*FreeResult, error) {
 		d.native.touch(touched...)
 		return r, d.native.free(p, r)
 	}
+	d.settle(p) // a download that was just stopped could still write
 	files := []string{}
 	d.walkCache(p, func(f string, _ *meta) { files = append(files, f) })
 	until := time.Now().Add(graceWait)
@@ -865,7 +866,7 @@ func (d *Drive) deleteMounted(ctx context.Context, p string) error {
 	for _, f := range files {
 		d.cache.Remove(f)
 	}
-	d.vfs.FlushDirCache()
+	d.relist()
 	return nil
 }
 
@@ -877,12 +878,11 @@ func (d *Drive) Check() {
 		default:
 		}
 	} else if d.vfs != nil {
-		d.vfs.FlushDirCache()
+		d.relist()
 	}
 	d.Kick()
 }
 
-// Refresh forgets cached folder listings after files were added online.
 // Refresh looks for changes online, at once if it is told where.
 func (d *Drive) Refresh(ctx context.Context, p string) {
 	if d.native != nil {
@@ -893,7 +893,38 @@ func (d *Drive) Refresh(ctx context.Context, p string) {
 		d.native.refreshAll()
 		return
 	}
+	d.relist()
+}
+
+// relist makes every folder be asked for again. rclone's own way does nothing
+// for a folder with an open file in it, or below it: while something downloads,
+// new files would stay unseen.
+func (d *Drive) relist() {
 	d.vfs.FlushDirCache()
+	if root, err := d.vfs.Root(); err == nil {
+		expire(root)
+	}
+}
+
+func expire(dir *vfs.Dir) {
+	mu, ok := inside[sync.RWMutex](dir, "mu")
+	items, ok2 := inside[map[string]vfs.Node](dir, "items")
+	read, ok3 := inside[time.Time](dir, "read")
+	if !ok || !ok2 || !ok3 {
+		return
+	}
+	mu.Lock()
+	*read = time.Time{}
+	subs := []*vfs.Dir{}
+	for _, n := range *items {
+		if sub, ok := n.(*vfs.Dir); ok {
+			subs = append(subs, sub)
+		}
+	}
+	mu.Unlock()
+	for _, sub := range subs {
+		expire(sub)
+	}
 }
 
 func (d *Drive) Kick() {
@@ -1004,6 +1035,9 @@ func (d *Drive) fetchOnce(ctx context.Context, p string, n vfs.Node) error {
 		return end(d.have(p), err)
 	}
 	defer leave()
+	if w.Err() != nil {
+		return end(d.have(p), w.Err())
+	}
 	h, err := d.vfs.OpenFile(p, os.O_RDONLY, 0)
 	if err != nil {
 		return end(0, err)
@@ -1016,7 +1050,9 @@ func (d *Drive) fetchOnce(ctx context.Context, p string, n vfs.Node) error {
 	}
 	quiet := context.AfterFunc(w, func() { d.unblock(p) })
 	read := make(chan error, 1)
+	closed := d.opened(p)
 	go func() {
+		defer closed()
 		_, err := io.Copy(io.Discard, until{w, h})
 		read <- errors.Join(err, h.Close())
 	}()
