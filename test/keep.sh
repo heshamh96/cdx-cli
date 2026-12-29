@@ -27,6 +27,7 @@ sleep 1.5; echo "  $K: $(have) MB after"
 T=$(date +%s); for i in $(seq 60); do [ "$($C ls one: | grep -c '^local')" = 1 ] && break; sleep .7; done; echo "  $K: complete after $(( $(date +%s) - T )) s more"
 sleep .3; kill $S; cmp $H/cloud/big.bin $M/big.bin || [ $K = always ] || no "file differs"
 echo "  $K: sent $(awk '/^SENT/{n+=$4} END{printf "%.1f", n/1e6}' $H/srv.log) MB for a file of 60.0 MB, $R"; grep -i 'checksum\|panic\|damaged' $H/c/run/one.log | cut -c1-200
-N=$(awk '/^SENT/{n+=$4} END{printf "%d", n/1e6}' $H/srv.log); W=61; [ $K = kill ] || [ $K = frozen ] && W=82; [ $K = bad ] || [ $K = always ] && W=121
+N=$(awk '/^SENT/{n+=$4} END{printf "%d", n/1e6}' $H/srv.log); W=61; [ $K = kill ] && W=82; [ $K = frozen ] && W=103; # each forced end costs at most the last 21 MB
+[ $K = bad ] || [ $K = always ] && W=121
 [ "$N" -le $W ] || no "sent $N MB, at most $W"
 [ $R = bad ] && tail -5 $H/c/run/one.log | cut -c1-250; $C down one >/dev/null; [ $R = ok ]
