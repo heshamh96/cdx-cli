@@ -84,5 +84,38 @@ def _post(self):
     k, rel, o = gone[i]; par = ids.get(b.get('parentReference', {}).get('id'), os.path.dirname(rel)); new = os.path.join(par, b.get('name') or os.path.basename(rel))
     if os.path.exists(os.path.join(root, new)): return self.js({'error': {'code': 'nameAlreadyExists', 'message': 'exists'}}, 409)
     os.rename(os.path.join(root + '.bin', str(k)), os.path.join(root, new)); del gone[i]; self.js(item(new))
+# Uploads: small files at once, larger ones in pieces. UPSLOW is the time each piece takes.
+def _name(u):
+    m = re.search(r'/items/([^/:]+):/(.+?):/(content|createUploadSession)', u) or re.search(r'/(root):/(.+?):/(content|createUploadSession)', u)
+    return os.path.join(ids[m[1]], m[2])
+def _write(self, rel, at, n, last):
+    os.makedirs(root + '.up', exist_ok=True); part = os.path.join(root + '.up', rel.encode().hex())
+    with open(part, 'r+b' if at and os.path.exists(part) else 'wb') as f:
+        f.seek(at)
+        while n > 0:
+            d = self.rfile.read(min(1 << 16, n))
+            if not d: self.close_connection = True; return False
+            f.write(d); n -= len(d); time.sleep(float(os.environ.get('UPSLOW', '0')))
+    if last: os.replace(part, os.path.join(root, rel)); print('RECEIVED', rel, flush=True)
+    return True
+def _put(self):
+    u = unquote(urlparse(self.path).path); n = int(self.headers.get('Content-Length') or 0); print('PUT', u, self.headers.get('Content-Range'), n, flush=True)
+    if not u.startswith('/up/'):
+        rel = _name(u); return _write(self, rel, 0, n, True) and self.js(item(rel), 201)
+    rel = bytes.fromhex(u[4:]).decode(); a, b, size = map(int, re.match(r'bytes (\d+)-(\d+)/(\d+)', self.headers['Content-Range']).groups())
+    if _write(self, rel, a, n, b + 1 == size): self.js(item(rel), 201) if b + 1 == size else self.js({'nextExpectedRanges': [f'{b + 1}-']}, 202)
+_restore = _post
+def _post(self):
+    u = unquote(urlparse(self.path).path)
+    if not u.endswith('/createUploadSession'): return _restore(self)
+    self.rfile.read(int(self.headers.get('Content-Length') or 0)); print('POST', u, flush=True)
+    self.js({'uploadUrl': f'http://127.0.0.1:{port}/up/' + _name(u).encode().hex(), 'expirationDateTime': '2099-01-01T00:00:00Z', 'nextExpectedRanges': ['0-']})
+def _patch(self):
+    self.rfile.read(int(self.headers.get('Content-Length') or 0)); self.js(item(ids[re.search(r'/items/([^/:]+)', unquote(urlparse(self.path).path))[1]]))
+_get = H.do_GET
+def _sessions(self):
+    if not self.path.startswith('/up/'): return _get(self)
+    part = os.path.join(root + '.up', self.path[4:]); self.js({'nextExpectedRanges': [f'{os.path.getsize(part) if os.path.exists(part) else 0}-']})
+H.do_PUT = _put; H.do_PATCH = _patch; H.do_GET = _sessions
 gone = {}; H.do_DELETE = _del; H.do_POST = _post
 ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()

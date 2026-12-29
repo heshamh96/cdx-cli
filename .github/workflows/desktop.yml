@@ -1,0 +1,31 @@
+# The finished app in a real GNOME desktop: every button, and real updates from
+# older versions while files move. Started by hand with the number of a release
+# build, before that build is published.
+name: Desktop test
+on:
+  workflow_dispatch:
+    inputs:
+      build: {description: "Number of the release build's run", required: true}
+permissions: {contents: read, actions: read}
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        test: [clicks, update 0.1.4, update 0.1.5]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env: {GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}"}
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -qq && sudo apt-get install -yqq gnome-shell gnome-shell-extension-appindicator nautilus xwayland flatpak ostree fuse3 python3-pil fonts-cantarell fonts-noto-core dbus-daemon xdg-desktop-portal-gnome
+      - run: |
+          flatpak remote-add --user flathub https://flathub.org/repo/flathub.flatpakrepo
+          gh run download ${{ inputs.build }} -n release-$(uname -m) -D new
+          set -- ${{ matrix.test }}; [ $# = 1 ] || gh release download v$2 -R heshamh96/Cloud-Drive-X -p "*-$(uname -m).flatpak" -D old
+          flatpak install --user -y --noninteractive flathub $(flatpak info --show-runtime new/Cloud-Drive-X-*.flatpak 2>/dev/null || echo org.gnome.Platform//51) | tail -1
+          case $1 in clicks) bash test/desktop.sh clicks new/Cloud-Drive-X-*.flatpak;; update) bash test/desktop.sh update old/Cloud-Drive-X-*.flatpak new/Cloud-Drive-X-*.flatpak;; esac
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "desktop-${{ matrix.test }}-${{ matrix.os }}", path: desktop}
