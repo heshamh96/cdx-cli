@@ -19,6 +19,8 @@ Prefer windows and buttons? [Cloud-Drive-X](https://github.com/heshamh96/Cloud-D
 
 ## Use
 
+`google` in these examples is the name of an account, not of the service. A second Google account is called `google2`, or what you choose: `cdx login google --name work` makes it `work:Photos`. `cdx status` lists the names. [Step by step: several accounts, and moving a large folder on a server](https://cdx.meta-thinking.net/commands#accounts)
+
 ```sh
 cdx login google            # or: cdx login onedrive
 cdx up                      # the drives appear in your home folder

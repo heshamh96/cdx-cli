@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -161,19 +162,23 @@ func views(args []string) ([]accountView, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := []accountView{}
-	for _, a := range as {
-		v := accountView{Account: a, pauseView: pauseOf(a), Running: service.Running(a.Name)}
-		if v.Running {
-			v.Live = &drive.Status{}
-			if err := service.Call(a.Name, "GET", "/status", "", v.Live); errors.Is(err, service.ErrNotRunning) {
-				v.Running, v.Live = false, nil // it stopped just now
-			} else if err != nil {
-				v.Live.Name, v.Live.Error = a.Name, err.Error() // the other drives still show
+	out := make([]accountView, len(as))
+	var g sync.WaitGroup // one slow drive doesn't hold up the others
+	for i, a := range as {
+		g.Go(func() {
+			v := accountView{Account: a, pauseView: pauseOf(a), Running: service.Running(a.Name)}
+			if v.Running {
+				v.Live = &drive.Status{}
+				if err := service.Call(a.Name, "GET", "/status", "", v.Live); errors.Is(err, service.ErrNotRunning) {
+					v.Running, v.Live = false, nil // it stopped just now
+				} else if err != nil {
+					v.Live.Name, v.Live.Error = a.Name, err.Error() // the other drives still show
+				}
 			}
-		}
-		out = append(out, v)
+			out[i] = v
+		})
 	}
+	g.Wait()
 	return out, nil
 }
 

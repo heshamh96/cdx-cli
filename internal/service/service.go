@@ -320,7 +320,12 @@ func Up(name string) error {
 	}
 	if Running(name) {
 		var s drive.Status
-		if err := call(name, "GET", "/status", "", &s); err != nil || s.Moving > 0 || !state.Older(s.Version, state.Version) {
+		err := call(name, "GET", "/status", "", &s)
+		if errors.Is(err, ErrSilent) { // busy, or it hangs, as older versions could
+			err = call(name, "GET", "/status", "", &s)
+		}
+		hangs := errors.Is(err, ErrSilent)
+		if !hangs && (err != nil || s.Moving > 0 || !state.Older(s.Version, state.Version)) {
 			_ = os.Remove(moving(name))
 			return nil
 		}
@@ -386,21 +391,36 @@ func Stop(name string) error {
 	return Down(name)
 }
 
-// Down stops a drive and waits until it has ended.
+// Down stops a drive and waits until it has ended. One that hangs is ended by
+// force: what is not online yet is on the disk, and goes up after the next start.
 func Down(name string) error {
-	if err := Call(name, "POST", "/stop", "", nil); err != nil {
-		if errors.Is(err, ErrNotRunning) {
-			return nil
-		}
+	wait := patience // uploads get 30s to finish
+	if err := Call(name, "POST", "/stop", "", nil); errors.Is(err, ErrNotRunning) {
+		return nil
+	} else if errors.Is(err, ErrSilent) {
+		wait = 0
+	} else if err != nil {
 		return err
 	}
-	for i := 0; i < 750; i++ { // uploads get 30s to finish
-		if !Running(name) {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
+	if ended(name, wait) {
+		return nil
 	}
-	return fmt.Errorf("%s is still finishing uploads", name)
+	_ = Host("pkill", "-KILL", "-f", "cdx serve "+name+"$").Run()
+	if ended(name, 5*time.Second) {
+		return nil
+	}
+	return fmt.Errorf("%s does not stop; restart this computer to end it", name)
+}
+
+var patience = 75 * time.Second
+
+func ended(name string, wait time.Duration) bool {
+	for end := time.Now().Add(wait); Running(name); time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(end) {
+			return false
+		}
+	}
+	return true
 }
 
 func unit(name string) string { return "cdx-" + name }

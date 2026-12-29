@@ -30,6 +30,10 @@ def item(rel):
     if not rel: o['root'] = {}
     return o
 class H(BaseHTTPRequestHandler):
+    def parse_request(self):  # with <root>.mute the cloud takes questions and says nothing
+        ok = super().parse_request()
+        while ok and os.path.exists(root + '.mute'): time.sleep(.2)
+        return ok
     protocol_version = 'HTTP/1.1'
     def log_message(self, *a): pass
     def js(self, o, code=200):

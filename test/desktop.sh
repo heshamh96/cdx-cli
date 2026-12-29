@@ -98,6 +98,11 @@ clicks)
   at 465 169; sleep 2.5; shot 11-trash; at 896 295; want "restore" 8 '[ -e "$T/cloud/Work/gone.txt" ] && $X ls one:Work | grep -q gone'
   echo "-- free up space, and everything arrives in the end"; at 303 169; sleep 1.5; at 841 287; want "free up Films" 12 '[ "$(st Films)" = "online False False" ]'; sleep 1.5; shot 12-freed
   rm "$T/cloud.stall"; at 781 287; want "Films arrives" 60 '[ "$(st Films | cut -d" " -f1)" = local ]'; for i in one two three; do cmp "$T/cloud/Films/$i.mp4" "$HOME/cdx-m/Films/$i.mp4" || no "$i differs"; done
+  echo "-- the whole cloud says nothing"; touch "$T/cloud.mute"; sleep 65 # what it said before is old by now
+  at 823 81; sleep .8; at 590 414; want "pause in the silence" 6 '[[ "$(drv)" = "running paused"* ]]'; sleep 1; shot 16-mute-paused
+  at 903 178; want "resume in the silence" 6 '[[ "$(drv)" = "running going"* ]]'; sleep 1
+  at 811 377; want "keep in the silence" 6 '[ "$(st Work | cut -d" " -f2)" = True ]'; sleep .7
+  at 914 81; want "stop in the silence" 20 '[[ "$(drv)" = stopped* ]]'; sleep 1; at 914 81; want "start in the silence" 20 '[[ "$(drv)" = running* ]]'; sleep 2; shot 17-mute-started; rm "$T/cloud.mute"; sleep 4
   echo "-- changed with cdx, seen by the window"; $X pause one >/dev/null; sleep 6; shot 13-outside-paused; $X resume one >/dev/null; $X down one; sleep 6; shot 14-outside-stopped; $X up one; sleep 7; shot 15-outside-started
   echo "-- opened again while the app hangs"; p=$(pgrep -f '^(/app/bin/)?cloud-drive-x$' | head -1); echo "     app $p" ;;
 update)

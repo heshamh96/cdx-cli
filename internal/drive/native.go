@@ -1126,18 +1126,9 @@ func (n *native) askHere() error {
 	return n.hold(strings.Fields(out))
 }
 
-func (n *native) fill(ctx context.Context, s *Status) {
+func (n *native) fill(s *Status) {
 	s.Mountpoint = n.path
-	if about := n.d.fs.Features().About; about != nil {
-		if u, err := about(ctx); err == nil {
-			if u.Used != nil {
-				s.Used = *u.Used
-			}
-			if u.Total != nil {
-				s.Total = *u.Total
-			}
-		}
-	}
+	n.d.fillQuota(s)
 	n.idx.mu.Lock()
 	defer n.idx.mu.Unlock()
 	n.mu.Lock()

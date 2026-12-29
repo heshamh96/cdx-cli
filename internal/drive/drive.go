@@ -170,6 +170,7 @@ func Open(ctx context.Context, a *state.Account) (*Drive, error) {
 		d.cloudAt = strings.TrimRight(at, "/") + "/" + cmp.Or(config.GetValue(a.Name, "tenant_api_version"), "v2.0")
 	}
 	d.metered = d.watch(f)
+	d.rememberQuota()
 	d.waitToNotify()
 	d.link.lost(ctx) // does it start without the internet?
 	d.setHold(a.IsPaused())
@@ -1300,10 +1301,13 @@ func diskFree() int64 {
 func (d *Drive) Status() *Status {
 	s := &Status{Name: d.Name, Version: state.Version, Offline: d.Offline(), DiskFree: diskFree()}
 	if d.native != nil {
-		d.native.fill(context.Background(), s)
+		d.native.fill(s)
 	} else {
 		s.Mountpoint = d.mnt.MountPoint
-		s.Total, s.Used, _ = d.vfs.Statfs()
+		if d.fs.Features().About == nil {
+			s.Total, s.Used, _ = d.vfs.Statfs()
+		}
+		d.fillQuota(s)
 		d.walkCache("", func(_ string, m *meta) {
 			s.Local += m.present()
 			if m.Dirty {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -32,12 +33,16 @@ func activities(args []string) ([]activityView, error) {
 		return nil, err
 	}
 	out := make([]activityView, len(as))
+	var g sync.WaitGroup
 	for i, a := range as {
-		v := &out[i]
-		v.Provider, v.Email, v.pauseView = a.Provider, a.Email, pauseOf(a)
-		v.Activity = drive.Activity{Name: a.Name, Transfers: []drive.Transfer{}, Recent: []drive.Transfer{}, Moves: []drive.Job{}}
-		v.Running = service.Running(a.Name) && service.Call(a.Name, "GET", "/activity", "", &v.Activity) == nil
+		g.Go(func() {
+			v := &out[i]
+			v.Provider, v.Email, v.pauseView = a.Provider, a.Email, pauseOf(a)
+			v.Activity = drive.Activity{Name: a.Name, Transfers: []drive.Transfer{}, Recent: []drive.Transfer{}, Moves: []drive.Job{}}
+			v.Running = service.Running(a.Name) && service.Call(a.Name, "GET", "/activity", "", &v.Activity) == nil
+		})
 	}
+	g.Wait()
 	return out, nil
 }
 
