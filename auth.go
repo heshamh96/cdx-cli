@@ -40,8 +40,10 @@ type provider struct {
 	userURL                     string // answers with the signed-in user
 }
 
-// signInPage is what the browser shows afterwards. It must stay on one line.
-const signInPage = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Cloud-Drive-X</title><style>:root{color-scheme:light dark}body{margin:0;min-height:100vh;display:grid;place-items:center;font:16px/1.5 system-ui,sans-serif;background:light-dark(#f4f4f2,#17191a);color:light-dark(#1c1e1f,#ececea)}main{box-sizing:border-box;width:min(27rem,calc(100vw - 2rem));padding:2.5rem 2rem;text-align:center;background:light-dark(#fff,#1d1f21);border:1px solid light-dark(#dededb,#34383a);border-radius:16px}svg{width:56px;height:56px}h1{font-size:1.4rem;margin:1.1rem 0 .4rem}p{margin:0;color:light-dark(#5f6568,#a1a7aa);overflow-wrap:anywhere}p+p{margin-top:.8rem}</style></head><body><main>{{if .OK}}<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="#3b82f6"/><path d="m7 12.4 3.400 3.400 6.700-7.100" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><h1>You're signed in</h1><p>Your drive is being set up. You can close this tab and go back to Cloud-Drive-X or your terminal.</p>{{else}}<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="#c2410c"/><path d="M12 6.500v7M12 17v.1" fill="none" stroke="#fff" stroke-width="2.200" stroke-linecap="round"/></svg><h1>Sign-in didn't finish</h1><p>{{.Description}}</p><p>Close this tab and try again in Cloud-Drive-X or your terminal.</p>{{end}}</main></body></html>`
+// signInPage is what the browser shows afterwards. It must stay on one line. The
+// spaces at its end fill the server's buffer, so that the page itself is sent
+// before rclone closes the server.
+const signInPage = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Cloud-Drive-X</title><style>:root{color-scheme:light dark}body{margin:0;min-height:100vh;display:grid;place-items:center;font:16px/1.5 system-ui,sans-serif;background:light-dark(#f4f4f2,#17191a);color:light-dark(#1c1e1f,#ececea)}main{box-sizing:border-box;width:min(27rem,calc(100vw - 2rem));padding:2.5rem 2rem;text-align:center;background:light-dark(#fff,#1d1f21);border:1px solid light-dark(#dededb,#34383a);border-radius:16px}svg{width:56px;height:56px}h1{font-size:1.4rem;margin:1.1rem 0 .4rem}p{margin:0;color:light-dark(#5f6568,#a1a7aa);overflow-wrap:anywhere}p+p{margin-top:.8rem}</style></head><body><main>{{if .OK}}<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="#3b82f6"/><path d="m7 12.4 3.400 3.400 6.700-7.100" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><h1>You're signed in</h1><p>Your drive is being set up. You can close this tab and go back to Cloud-Drive-X or your terminal.</p>{{else}}<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="#c2410c"/><path d="M12 6.500v7M12 17v.1" fill="none" stroke="#fff" stroke-width="2.200" stroke-linecap="round"/></svg><h1>Sign-in didn't finish</h1><p>{{.Description}}</p><p>Close this tab and try again in Cloud-Drive-X or your terminal.</p>{{end}}</main></body></html>{{printf "%8000s" " "}}`
 
 const oneDriveURL = "https://graph.microsoft.com/v1.0/me/drive?$select=id,driveType"
 
@@ -135,8 +137,9 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 			}
 		}
 		fs.GetConfig(ctx).LogLevel = fs.LogLevelError // our own messages are enough
-		openBrowser := oauthutil.OpenURL
+		openBrowser, finish := oauthutil.OpenURL, func(error) {}
 		oauthutil.OpenURL = func(u string) error {
+			finish = answerLate()
 			fmt.Fprintln(os.Stderr, "cdx can see, change and delete the files in this drive, so that they work as a folder. Files and sign-in go only between this computer and the cloud service, never to us. Privacy policy: https://cdx.meta-thinking.net/privacy.html")
 			if kind == "onedrive" && !o.limited {
 				fmt.Fprintln(os.Stderr, "If Microsoft says that an admin must approve, press Ctrl+C and add --limited to the command: that asks for your own files only.")
@@ -154,7 +157,7 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 		_, err = config.CreateRemote(ctx, o.name, p.backend, params, opt)
 		signedIn()
 		stopTyping()
-		defer answerLate(err)()
+		finish(err)
 		if err != nil {
 			config.DeleteRemote(o.name)
 			return nil, fmt.Errorf("sign-in failed: %w", err)
@@ -206,25 +209,44 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 }
 
 // answerLate shows the page once more. rclone closes its server the moment it
-// has the answer, often before the browser has the page; browsers then ask
-// again, and would find nobody. Call done at the end of the sign-in.
-func answerLate(failed error) (done func()) {
-	l, err := net.Listen("tcp", oauthutil.RedirectURL[len("http://"):len(oauthutil.RedirectURL)-1])
-	if err != nil {
-		return func() {}
-	}
-	began := time.Now()
+// has the answer, sometimes before the browser has the page; browsers then ask
+// again at once, and would find nobody. Call it while rclone still listens: it
+// takes over the port when that is free, and answers once the sign-in is over.
+// finish says how that went, and waits a moment for a browser that asks late.
+func answerLate() (finish func(error)) {
+	var failed error
+	over, quit := make(chan struct{}), make(chan struct{})
 	page := template.Must(template.New("page").Parse(signInPage))
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-over:
+		case <-r.Context().Done():
+			return
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = page.Execute(w, struct {
 			OK          bool
 			Description string
 		}{failed == nil, "The answer was no, or it did not arrive."})
 	})}
-	go srv.Serve(l)
-	return func() {
-		time.Sleep(time.Until(began.Add(2 * time.Second)))
+	go func() {
+		for {
+			if l, err := net.Listen("tcp", oauthutil.RedirectURL[len("http://"):len(oauthutil.RedirectURL)-1]); err == nil {
+				_ = srv.Serve(l)
+				return
+			}
+			select {
+			case <-quit:
+				return
+			case <-time.After(3 * time.Millisecond):
+			}
+		}
+	}()
+	return func(err error) {
+		failed = err
+		close(over)
+		time.Sleep(time.Second)
+		close(quit)
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
