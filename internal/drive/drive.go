@@ -65,6 +65,7 @@ type Drive struct {
 	mnt      *mountlib.MountPoint
 	native   *native // set instead of the three above on macOS with the app
 	keepMu   sync.Mutex
+	streams  streams
 	kick     chan struct{}
 	whole    map[string]bool      // kept folders that are fully here; guarded by mu
 	missing  map[string]time.Time // kept paths that are gone; guarded by keepMu
@@ -340,14 +341,26 @@ func (d *Drive) Unmount() error {
 	if d.native != nil {
 		return d.native.close()
 	}
-	if !d.Offline() { // what waits is sent after the next start
-		d.vfs.WaitForWriters(30 * time.Second)
+	// Changes get some time to be sent. What is left stays on this device and is
+	// sent after the next start. Downloads go on then too.
+	for i := 0; i < 300 && !d.Offline() && !d.Paused() && d.unsent(); i++ {
+		time.Sleep(100 * time.Millisecond)
 	}
 	err := d.mnt.Unmount()
 	if err != nil && runtime.GOOS == "linux" {
 		err = letGo(d.mnt.MountPoint) // open in a file manager or terminal
 	}
 	return err
+}
+
+// unsent tells whether a change on this device is not online yet.
+func (d *Drive) unsent() bool {
+	for _, i := range d.cached() {
+		if s, ok := snap(i); ok && s.Dirty {
+			return true
+		}
+	}
+	return false
 }
 
 // letGo takes a mount out of the folder tree even while programs look into it.
@@ -586,24 +599,27 @@ func (d *Drive) evict(p string, until time.Time) (bool, int64) {
 }
 
 // unwant ends the downloads under p and takes away what would start them
-// again. Until done is called, no kept file is looked after. touched are the
+// again. Call done afterwards, to look after what is still kept. touched are the
 // paths whose marks may have changed.
 func (d *Drive) unwant(p string) (done func(), touched []string, err error) {
 	if err := d.Exists(p); err != nil {
 		return nil, nil, err
 	}
-	// Downloads of kept files may take hours. They step aside for this, and go
-	// on afterwards without the files under p.
+	// Other downloads go on meanwhile: they may take hours, or hang on a bad
+	// connection. On macOS they step aside and go on afterwards.
 	d.halt(p, false)
-	d.mu.Lock()
-	if d.tending != nil {
-		d.tending()
-	}
-	d.mu.Unlock()
-	d.keepMu.Lock()
-	done = func() {
-		d.keepMu.Unlock()
-		d.Kick()
+	done = d.Kick
+	if d.native != nil {
+		d.mu.Lock()
+		if d.tending != nil {
+			d.tending()
+		}
+		d.mu.Unlock()
+		d.keepMu.Lock()
+		done = func() {
+			d.keepMu.Unlock()
+			d.Kick()
+		}
 	}
 	a, err := d.account()
 	if err == nil {
@@ -623,6 +639,7 @@ func (d *Drive) unwant(p string) (done func(), touched []string, err error) {
 		done()
 		return nil, nil, err
 	}
+	d.halt(p, false) // what began meanwhile
 	return done, touched, nil
 }
 
@@ -991,11 +1008,32 @@ func (d *Drive) fetchOnce(ctx context.Context, p string, n vfs.Node) error {
 	if err != nil {
 		return end(0, err)
 	}
+	// Free may have let go of it since the list was made. It does so before it
+	// ends downloads, so this one either sees that here or is ended.
+	if a, err := d.account(); err == nil && !a.IsWanted(p) {
+		_ = h.Close()
+		return end(d.have(p), errCancelled)
+	}
 	quiet := context.AfterFunc(w, func() { d.unblock(p) })
-	_, err = io.Copy(io.Discard, until{w, h})
+	read := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, until{w, h})
+		read <- errors.Join(err, h.Close())
+	}()
+	select {
+	case err = <-read:
+	case <-w.Done():
+		// A connection that brings nothing can take minutes to give up. Nobody
+		// waits for that; the file is closed whenever it does.
+		select {
+		case err = <-read:
+		case <-time.After(time.Second):
+			err = w.Err()
+		}
+	}
 	quiet()
 	have := d.have(p)
-	if err = errors.Join(err, h.Close()); err == nil {
+	if err == nil {
 		err = d.check(w, p) // only then it counts as here
 	}
 	return end(have, err)
@@ -1061,7 +1099,8 @@ func (d *Drive) maintain(ctx context.Context) error {
 		err := d.download(ctx, k)
 		mu.Lock()
 		defer mu.Unlock()
-		if err == nil && ctx.Err() == nil {
+		now, _ := d.account() // it may have been freed meanwhile
+		if err == nil && ctx.Err() == nil && now != nil && slices.Contains(slices.Concat(now.Kept, now.Fetch), k) {
 			whole[k] = true
 			if slices.Contains(a.Fetch, k) {
 				errs = append(errs, d.fetched(k))

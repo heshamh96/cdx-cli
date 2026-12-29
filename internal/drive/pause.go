@@ -115,6 +115,7 @@ func (d *Drive) CheckPause() error {
 			}
 		}
 		d.holdMoves()
+		d.letGoOfSilent()
 		return nil
 	}
 	if d.cache != nil {
@@ -141,6 +142,7 @@ func (d *Drive) watchPause(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			d.streams.drop(silence)
 			if d.Paused() {
 				_ = d.CheckPause()
 			} else {

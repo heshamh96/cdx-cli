@@ -58,6 +58,7 @@ func (d *Drive) PauseFile(p string) error {
 		}
 	}
 	d.mu.Unlock()
+	d.letGoOfSilent()
 	if len(found) == 0 {
 		if d.isResting(p) {
 			return nil
@@ -97,7 +98,7 @@ func (d *Drive) ResumeFile(p string) error {
 	}
 	d.mu.Unlock()
 	if len(ps) == 0 {
-		return errors.New("not paused")
+		return d.Exists(p) // it goes on already
 	}
 	errs := []error{d.saveResting()}
 	for _, q := range ps {

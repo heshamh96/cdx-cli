@@ -17,7 +17,7 @@ func TestPauseFile(t *testing.T) {
 	big := strings.Repeat("0123456789abcdef", 24<<20/16)
 	put(t, filepath.Join(m.cloud, "big"), big)
 	id := s(m.children("root")["big"]["id"])
-	if m.d.PauseFile("big") == nil || m.d.ResumeFile("big") == nil {
+	if m.d.PauseFile("big") == nil || m.d.ResumeFile("none") == nil {
 		t.Fatal("nothing to pause")
 	}
 	if err := m.d.Download("big"); err != nil {

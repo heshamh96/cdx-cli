@@ -24,7 +24,10 @@ import (
 	"github.com/heshamh96/cdx-cli/internal/state"
 )
 
-var ErrNotRunning = errors.New("drive is not running")
+var (
+	ErrNotRunning = errors.New("drive is not running")
+	ErrSilent     = errors.New("the drive is busy and does not answer")
+)
 
 func label(a *state.Account) string { return filepath.Base(a.Mountpoint) }
 
@@ -182,7 +185,32 @@ func handler(d *drive.Drive, stop func()) http.Handler {
 
 // Call sends one request to a running worker and decodes its reply into out.
 func Call(name, method, route, p string, out any) error {
-	c := http.Client{Transport: &http.Transport{
+	err := call(name, method, route, p, out)
+	if !errors.Is(err, errOlder) {
+		return err
+	}
+	// An update left it with the older program, which doesn't know this yet.
+	if err := Up(name); err != nil {
+		return err
+	}
+	if err = call(name, method, route, p, out); errors.Is(err, errOlder) {
+		return fmt.Errorf("%s finishes sending files first and then moves to the new version; try again in a moment", name)
+	}
+	return err
+}
+
+var (
+	errOlder = errors.New("this drive runs on another version of cdx")
+	// How long a drive may take to say what it is doing, which needs no internet.
+	answerIn = 10 * time.Second
+)
+
+func call(name, method, route, p string, out any) error {
+	limit := time.Duration(0)
+	if route == "/status" || route == "/activity" || route == "/stop" {
+		limit = answerIn
+	}
+	c := http.Client{Timeout: limit, Transport: &http.Transport{
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", state.Socket(name))
@@ -198,6 +226,10 @@ func Call(name, method, route, p string, out any) error {
 		if errors.As(err, &ne) && ne.Op == "dial" {
 			return fmt.Errorf("%s: %w (start it with: cdx up %s)", name, ErrNotRunning, name)
 		}
+		var te net.Error
+		if errors.As(err, &te) && te.Timeout() {
+			return fmt.Errorf("%s: %w", name, ErrSilent)
+		}
 		return err
 	}
 	defer res.Body.Close()
@@ -209,7 +241,7 @@ func Call(name, method, route, p string, out any) error {
 		var e struct{ Error string }
 		_ = json.Unmarshal(b, &e)
 		if e.Error == "" {
-			return fmt.Errorf("%s runs on another version of cdx; stop and start it first", name)
+			return errOlder
 		}
 		return errors.New(e.Error)
 	}
@@ -267,11 +299,31 @@ func Host(args ...string) *exec.Cmd {
 
 // Up starts a drive. One that an older version runs is restarted, unless it
 // still has changes to send. The older program could be the app's or cdx's own.
+//
+// Changes that wait, for a pause to end or for the internet, stay on this device
+// and are sent by the new one.
 func Up(name string) error {
+	if err := os.MkdirAll(filepath.Join(state.Home(), "run"), 0o700); err != nil {
+		return err
+	}
+	// The app and cdx may both want to start it.
+	l, err := os.OpenFile(filepath.Join(state.Home(), "run", name+".start"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	if err := syscall.Flock(int(l.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
 	if Running(name) {
 		var s drive.Status
-		if err := Call(name, "GET", "/status", "", &s); err != nil || s.Uploading > 0 || !state.Older(s.Version, state.Version) {
+		if err := call(name, "GET", "/status", "", &s); err != nil || s.Moving > 0 || !state.Older(s.Version, state.Version) {
+			_ = os.Remove(moving(name))
 			return nil
+		}
+		// If this is cut short, Moving tells the next one to start it again.
+		if err := os.WriteFile(moving(name), nil, 0o600); err != nil {
+			return err
 		}
 		if err := Down(name); err != nil {
 			return err
@@ -280,9 +332,6 @@ func Up(name string) error {
 	repairAutostart(name)
 	args, err := serveCommand(name)
 	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Join(state.Home(), "run"), 0o700); err != nil {
 		return err
 	}
 	log, err := os.OpenFile(state.LogFile(name), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
@@ -307,6 +356,7 @@ func Up(name string) error {
 			return fmt.Errorf("%s is taking too long to start; see %s", name, state.LogFile(name))
 		case <-time.After(150 * time.Millisecond):
 			if Running(name) {
+				_ = os.Remove(moving(name))
 				return nil
 			}
 		}
@@ -319,6 +369,21 @@ func lastLine(p string) string {
 	return strings.TrimPrefix(lines[len(lines)-1], "Error: ")
 }
 
+func moving(name string) string { return filepath.Join(state.Home(), "run", name+".moving") }
+
+// Moving tells whether a drive was stopped only to start it with a new version.
+func Moving(name string) bool {
+	_, err := os.Stat(moving(name))
+	return err == nil
+}
+
+// Stop stops a drive because the user wants it. It stays stopped.
+func Stop(name string) error {
+	_ = os.Remove(moving(name))
+	return Down(name)
+}
+
+// Down stops a drive and waits until it has ended.
 func Down(name string) error {
 	if err := Call(name, "POST", "/stop", "", nil); err != nil {
 		if errors.Is(err, ErrNotRunning) {
@@ -326,7 +391,7 @@ func Down(name string) error {
 		}
 		return err
 	}
-	for i := 0; i < 450; i++ { // uploads get 30s to finish
+	for i := 0; i < 750; i++ { // uploads get 30s to finish
 		if !Running(name) {
 			return nil
 		}

@@ -23,6 +23,10 @@ jobs:
       - if: runner.os == 'Linux'
         run: test/keep.sh ./cdx # nothing is downloaded twice
       - if: runner.os == 'Linux'
+        run: | # everything at once on a connection that hangs, and an update in the middle
+          for v in 9.0.1 9.0.2; do go build -ldflags "-X main.version=$v" -o cdx-$v .; done
+          test/together.sh ./cdx-9.0.1 ./cdx-9.0.2
+      - if: runner.os == 'Linux'
         name: Install the GNOME Files add-on
         run: | # Files and the password window are stand-ins; the install is real
           mkdir fake

@@ -33,6 +33,7 @@ class H(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     def log_message(self, *a): pass
     def js(self, o, code=200):
+        time.sleep(float(os.environ.get('LAG', '0')))
         b = json.dumps(o).encode(); self.send_response(code); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_HEAD(self): self.js({})
     def do_GET(self):
@@ -68,7 +69,9 @@ class H(BaseHTTPRequestHandler):
                 while left > 0:
                     d = f.read(min(1 << 18, left))
                     if bad: d = d[:100] + bytes([d[100] ^ 1]) + d[101:]; bad = False
-                    self.wfile.write(d); sent += len(d); left -= len(d); time.sleep(float(os.environ.get('SLOW', '.01')))
+                    self.wfile.write(d); self.wfile.flush(); sent += len(d); left -= len(d)
+                    while sent > 1000000 and os.path.exists(root + '.stall'): time.sleep(.2)  # a connection that hangs
+                    time.sleep(float(os.environ.get('SLOW', '.01')))
             except OSError: self.close_connection = True
             print('SENT', rel, a, sent, flush=True)
 def _del(self):

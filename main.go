@@ -166,8 +166,10 @@ func views(args []string) ([]accountView, error) {
 		v := accountView{Account: a, pauseView: pauseOf(a), Running: service.Running(a.Name)}
 		if v.Running {
 			v.Live = &drive.Status{}
-			if err := service.Call(a.Name, "GET", "/status", "", v.Live); err != nil {
-				return nil, err
+			if err := service.Call(a.Name, "GET", "/status", "", v.Live); errors.Is(err, service.ErrNotRunning) {
+				v.Running, v.Live = false, nil // it stopped just now
+			} else if err != nil {
+				v.Live.Name, v.Live.Error = a.Name, err.Error() // the other drives still show
 			}
 		}
 		out = append(out, v)
@@ -226,7 +228,7 @@ func newRoot() *cobra.Command {
 				return fmt.Errorf("%d changes are not online yet; try again when they are", s.Uploading)
 			}
 		}
-		if err := service.Down(n); err != nil {
+		if err := service.Stop(n); err != nil {
 			return err
 		}
 		if err := service.Autostart(n, false); err != nil {
@@ -268,7 +270,7 @@ func newRoot() *cobra.Command {
 
 	upgrade := false
 	up := each("up", "Start drives", "%s is running", func(n string) error {
-		if upgrade && !service.Running(n) {
+		if upgrade && !service.Running(n) && !service.Moving(n) {
 			return nil
 		}
 		return service.Up(n)
@@ -559,7 +561,7 @@ a second, such as 2M or 500K, or off. Without flags it shows the limits.`, Args:
 
 	root.AddCommand(li, logout, status, activityCmd(), ls, free,
 		up,
-		each("down", "Stop drives", "%s is stopped", service.Down),
+		each("down", "Stop drives", "%s is stopped", service.Stop),
 		each("sync", "Check for work now", "%s is checking", syncNow),
 		pauseCmd(),
 		oneFile(each("resume", "Go on syncing after a pause", "%s is syncing", func(n string) error { return setPause(n, time.Time{}) }), "/unrest", "%s goes on"),

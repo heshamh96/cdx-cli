@@ -277,7 +277,7 @@ func loginAgain(ctx context.Context, kind string, o loginOptions) error {
 	}
 	// A running drive holds the old sign-in and would write it back.
 	was := service.Running(old.Name)
-	if err := service.Down(old.Name); err != nil {
+	if err := service.Stop(old.Name); err != nil {
 		return err
 	}
 	for _, k := range []string{"client_id", "client_secret", "access_scopes", "token"} {

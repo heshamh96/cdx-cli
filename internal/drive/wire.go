@@ -1,6 +1,7 @@
 package drive
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/rclone/rclone/fs"
@@ -86,17 +88,85 @@ func isDownload(r *http.Request) bool {
 		strings.HasSuffix(p, "/content") || strings.HasSuffix(p, "/contentStream") // OneDrive
 }
 
-// receiving ends a download when a pause begins.
+// receiving ends a download when a pause begins, and when its connection brings
+// nothing any more.
 type receiving struct {
 	io.ReadCloser
 	paused func() bool
+	of     *streams
+	hangUp context.CancelFunc
+	since  time.Time // when it began to wait for data; zero when it doesn't
+	over   bool      // hung up on
 }
 
-func (r receiving) Read(b []byte) (int, error) {
+func (r *receiving) Read(b []byte) (int, error) {
 	if r.paused() {
 		return 0, fserrors.NoRetryError(errPaused)
 	}
-	return r.ReadCloser.Read(b)
+	r.of.waits(r, time.Now())
+	n, err := r.ReadCloser.Read(b)
+	if over := r.of.waits(r, time.Time{}); over && err != nil && err != io.EOF {
+		err = io.ErrUnexpectedEOF // a broken connection, which rclone replaces
+	}
+	return n, err
+}
+
+func (r *receiving) Close() error {
+	r.of.mu.Lock()
+	delete(r.of.live, r)
+	r.of.mu.Unlock()
+	defer r.hangUp()
+	return r.ReadCloser.Close()
+}
+
+// streams are the downloads' open connections.
+type streams struct {
+	mu   sync.Mutex
+	live map[*receiving]bool
+}
+
+// silence is how long a connection may bring nothing. Then a new one goes on
+// where it was. Without that, a download could hang for minutes.
+const silence = 30 * time.Second
+
+func (s *streams) add(r *receiving) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.live == nil {
+		s.live = map[*receiving]bool{}
+	}
+	s.live[r] = true
+}
+
+func (s *streams) waits(r *receiving, since time.Time) (over bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r.since = since
+	return r.over
+}
+
+// drop hangs up on connections that have brought nothing for some time.
+func (s *streams) drop(quiet time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for r := range s.live {
+		if !r.since.IsZero() && time.Since(r.since) > quiet {
+			r.over = true
+			delete(s.live, r)
+			r.hangUp()
+		}
+	}
+}
+
+// letGoOfSilent makes what the user just stopped end at once, even if its
+// connection hangs. Another file's connection that hangs is replaced earlier.
+func (d *Drive) letGoOfSilent() {
+	go func() {
+		for _, after := range []time.Duration{300 * time.Millisecond, time.Second, 2 * time.Second} {
+			time.Sleep(after)
+			d.streams.drop(time.Second)
+		}
+	}()
 }
 
 // block reads "bytes 0-99/1000", the part of a file that a request carries.
@@ -145,12 +215,23 @@ func (t metered) send(req *http.Request) (*http.Response, error) {
 		return nil, fserrors.NoRetryError(errPaused)
 	}
 	if !ok || req.Body == nil {
-		res, err := base.RoundTrip(req)
-		// OneDrive sends files from another address, known only by the answer.
-		if err == nil && req.Method == http.MethodGet && !strings.Contains(res.Header.Get("Content-Type"), "json") {
-			res.Body = receiving{res.Body, t.paused}
+		if req.Method != http.MethodGet {
+			return base.RoundTrip(req)
 		}
-		return res, err
+		ctx, hangUp := context.WithCancel(req.Context())
+		res, err := base.RoundTrip(req.WithContext(ctx))
+		if err != nil {
+			hangUp()
+			return res, err
+		}
+		r := &receiving{ReadCloser: res.Body, paused: t.paused, of: &t.d.streams, hangUp: hangUp}
+		// OneDrive sends files from another address, known only by the answer.
+		if strings.Contains(res.Header.Get("Content-Type"), "json") {
+			r.paused = func() bool { return false }
+		}
+		t.d.streams.add(r)
+		res.Body = r
+		return res, nil
 	}
 	u := t.m.open(req.URL.String(), size)
 	r := *req

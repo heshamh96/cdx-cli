@@ -30,11 +30,13 @@ import (
 // forget a download that has run for hours, and the user would pay for it
 // twice. It also never compares a finished file with the one online.
 type guard struct {
-	mu      sync.Mutex
+	mu      sync.Mutex        // held only for moments, as clicks wait for it
+	writing sync.Mutex        // one WriteDown at a time
+	filing  sync.Mutex        // one saveDoubts at a time
 	saved   map[string]string // what was written down last, by path
 	size    map[string]int64  // how much of the file that was
 	open    map[string]*doubt // files that are not checked yet
-	checked sync.Mutex        // one file at a time
+	checked chan struct{}     // one file at a time
 }
 
 // doubt is a file that began to arrive and was not compared yet.
@@ -125,11 +127,13 @@ func (d *Drive) WriteDown() {
 	}
 	data, metas := d.roots()
 	g := &d.guard
+	g.writing.Lock()
+	defer g.writing.Unlock()
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if g.saved == nil {
 		g.saved, g.size = map[string]string{}, map[string]int64{}
 	}
+	g.mu.Unlock()
 	all, doubts := d.cached(), false
 	for p, i := range all {
 		s, ok := snap(i)
@@ -137,12 +141,15 @@ func (d *Drive) WriteDown() {
 			continue
 		}
 		mark := s.mark()
-		_, before := g.saved[p]
-		if g.saved[p] == mark || !s.open && !s.Dirty && !before {
-			continue
-		}
-		if !s.Dirty && s.open && s.Rs.Size() < s.Size && g.open[p] == nil {
+		g.mu.Lock()
+		was, before := g.saved[p]
+		same := was == mark || !s.open && !s.Dirty && !before
+		if !same && !s.Dirty && s.open && s.Rs.Size() < s.Size && g.open[p] == nil {
 			g.open[p], doubts = &doubt{}, true
+		}
+		g.mu.Unlock()
+		if same {
+			continue
 		}
 		if err := d.save(p, i, s, data, metas); err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
@@ -150,16 +157,19 @@ func (d *Drive) WriteDown() {
 			}
 			continue
 		}
+		g.mu.Lock()
 		if s.open || s.Dirty {
 			g.saved[p], g.size[p] = mark, s.Rs.Size()
 		} else {
 			delete(g.saved, p)
 			delete(g.size, p)
 		}
+		g.mu.Unlock()
 		if !s.Dirty {
 			_ = os.Remove(spareFile(d.Name, p))
 		}
 	}
+	g.mu.Lock()
 	for p := range g.saved { // renamed or removed
 		if all[p] == nil {
 			delete(g.saved, p)
@@ -167,6 +177,7 @@ func (d *Drive) WriteDown() {
 			_ = os.Remove(spareFile(d.Name, p))
 		}
 	}
+	g.mu.Unlock()
 	if doubts {
 		d.saveDoubts()
 	}
@@ -220,8 +231,17 @@ func (d *Drive) save(p string, i *vfscache.Item, s snapshot, data, metas string)
 	return writeSynced(filepath.Join(metas, at), spareDir(d.Name), s.Info)
 }
 
+// saveDoubts is called without the lock.
 func (d *Drive) saveDoubts() {
-	if err := writeSynced(guardFile(d.Name), spareDir(d.Name), d.guard.open); err != nil {
+	d.guard.filing.Lock()
+	defer d.guard.filing.Unlock()
+	now := map[string]doubt{}
+	d.guard.mu.Lock()
+	for p, o := range d.guard.open {
+		now[p] = *o
+	}
+	d.guard.mu.Unlock()
+	if err := writeSynced(guardFile(d.Name), spareDir(d.Name), now); err != nil {
 		rfs.Errorf(nil, "cdx: %v", err)
 	}
 }
@@ -306,19 +326,36 @@ func (d *Drive) sumOf(ctx context.Context, o rfs.Object) (hash.Type, string) {
 // copy is removed, and errDifferent says that it has to come again.
 func (d *Drive) check(ctx context.Context, p string) error {
 	g := &d.guard
-	g.checked.Lock()
-	defer g.checked.Unlock()
 	g.mu.Lock()
 	seen := g.open[p]
+	if g.checked == nil {
+		g.checked = make(chan struct{}, 1)
+	}
+	turn := g.checked
 	g.mu.Unlock()
 	if seen == nil || d.cache == nil {
 		return nil
 	}
+	select {
+	case turn <- struct{}{}:
+		defer func() { <-turn }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	g.mu.Lock()
+	again := g.open[p] == seen
+	g.mu.Unlock()
+	if !again {
+		return nil // somebody else checked it just now
+	}
 	settled := func() error {
 		g.mu.Lock()
-		defer g.mu.Unlock()
-		if g.open[p] == seen {
+		mine := g.open[p] == seen
+		if mine {
 			delete(g.open, p)
+		}
+		g.mu.Unlock()
+		if mine {
 			d.saveDoubts()
 		}
 		return nil
@@ -382,8 +419,8 @@ func (d *Drive) check(ctx context.Context, p string) error {
 	if same {
 		seen.Sum = got
 	}
-	d.saveDoubts()
 	g.mu.Unlock()
+	d.saveDoubts()
 	if !same {
 		d.lookAgain(p)
 	}

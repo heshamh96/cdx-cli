@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -133,6 +134,11 @@ func (d *Drive) keepHeld(t Transfer) {
 func (d *Drive) halt(p string, onlyAuto bool) (n int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	defer func() {
+		if n > 0 {
+			d.letGoOfSilent()
+		}
+	}()
 	if d.fetches.stopped == nil {
 		d.fetches.stopped = map[string]time.Time{}
 	}
@@ -260,7 +266,7 @@ func (d *Drive) Cancel(p string) error {
 		found = found || state.Under(h, p)
 	}
 	d.mu.Unlock()
-	if a, err := d.account(); err == nil && a.IsFetched(p) {
+	if a, err := d.account(); err == nil && (a.IsFetched(p) || a.IsKept(p) && d.native == nil && d.lacks(p)) {
 		found = true // still waiting for its turn
 	}
 	if d.native == nil {
@@ -278,6 +284,12 @@ func (d *Drive) Cancel(p string) error {
 		d.native.touch(touched...)
 	}
 	return nil
+}
+
+// lacks tells whether p is a file that is not all here.
+func (d *Drive) lacks(p string) bool {
+	n, err := d.vfs.Stat(p)
+	return err == nil && !n.IsDir() && d.fileStatus(p, n.Size()) != "local"
 }
 
 // describeFetches adds what is known about downloads to a report.
@@ -365,12 +377,26 @@ func (d *Drive) endReading(p string, err error) bool {
 }
 
 // have says how much of a file is on this device, while it is being read.
+//
+// The record is locked while it is saved, which a busy disk makes slow. Then the
+// answer is what was saved last: nobody's click waits for the disk.
 func (d *Drive) have(p string) (n int64) {
-	d.inItem(p, func(i *vfscache.Item) {
-		if info, ok := peek[vfscache.Info](i, "info"); ok {
-			n = info.Rs.Size()
+	item := d.cache.Item(p)
+	mu := (*sync.Mutex)(unsafe.Pointer(reflect.ValueOf(item).Elem().FieldByName("mu").UnsafeAddr()))
+	for i := 0; !mu.TryLock(); i++ {
+		if i == 20 {
+			_, root := d.roots()
+			if m := readMeta(filepath.Join(root, filepath.FromSlash(p))); m != nil {
+				n = m.present()
+			}
+			return n
 		}
-	})
+		time.Sleep(5 * time.Millisecond)
+	}
+	defer mu.Unlock()
+	if info, ok := peek[vfscache.Info](item, "info"); ok {
+		n = info.Rs.Size()
+	}
 	return n
 }
 

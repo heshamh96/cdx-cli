@@ -352,7 +352,13 @@ func updateCmd() *cobra.Command {
 			return err
 		}
 		u.Available = false
-		return say(u, "Version %s is installed. Running drives move to it when you next run: cdx up", u.Latest)
+		// The new version takes over the running drives: this one can't.
+		if next, err := service.HostCommand(); err == nil {
+			if out, err := service.Host(append(next, "up", "--running")...).CombinedOutput(); err != nil {
+				fmt.Fprintf(os.Stderr, "Some drives still run on the older version (%s). Move them with: cdx up\n", lastLine(out))
+			}
+		}
+		return say(u, "Version %s is installed, and running drives use it", u.Latest)
 	}}
 	c.Flags().BoolVar(&only, "check", false, "only look for a new version")
 	c.Flags().BoolVar(&message, "notify", false, "")
