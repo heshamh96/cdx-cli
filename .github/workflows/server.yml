@@ -1,0 +1,16 @@
+# cdx on a server without a screen, several times over, to catch what only
+# goes wrong now and then. Started by hand.
+name: Server test
+on: workflow_dispatch
+permissions: {contents: read}
+jobs:
+  server:
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-24.04, ubuntu-24.04-arm], try: [1, 2, 3, 4]}}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: {go-version-file: go.mod}
+      - run: CGO_ENABLED=0 go build -o cdx . && (command -v fusermount3 || (sudo apt-get update -qq && sudo apt-get install -yqq fuse3))
+      - run: bash test/server.sh ./cdx

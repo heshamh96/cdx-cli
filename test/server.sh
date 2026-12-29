@@ -19,7 +19,10 @@ id=$(id -u cdxsrv)
 # programs start anew.
 sudo loginctl terminate-user cdxsrv || true
 sleep 3
-sudo systemctl restart "user@$id"
+sudo systemctl restart "user@$id" || {
+  systemctl status "user@$id" --no-pager || true
+  sudo journalctl --no-pager -o short-precise -n 80 "_UID=$id" + "_SYSTEMD_UNIT=user@$id.service" + "UNIT=user@$id.service"
+  sudo ps -u cdxsrv -o pid,stat,wchan:30,etime,args; sudo cat /home/cdxsrv/.config/cdx/run/srv.log; exit 1; }
 for i in $(seq 40); do
   folder=$(sudo ls /home/cdxsrv | grep '^cdx-' || true)
   sudo grep -q " /home/cdxsrv/$folder " /proc/mounts && [ -n "$folder" ] && break
