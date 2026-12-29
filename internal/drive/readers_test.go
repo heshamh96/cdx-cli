@@ -38,6 +38,20 @@ func TestKindOf(t *testing.T) {
 	}
 }
 
+func TestDrawsPreview(t *testing.T) {
+	for line, want := range map[string]bool{
+		"/usr/bin/ffmpeg -i /tmp/gnome-desktop-file-to-thumbnail.mp4 -frames:v 1 /tmp/gnome-desktop-thumbnailer.png": true,
+		"ffmpeg -i /home/me/a.mp4 /tmp/.gnome_desktop_thumbnail.AB12CD":                                              true,
+		"ffmpeg -i /home/me/a.mp4 /home/me/.cache/thumbnails/large/x.png":                                            true,
+		"ffmpeg -i /home/me/a.mp4 /home/me/thumbnails/b.mp4":                                                         false,
+		"vlc /home/me/a.mp4": false,
+	} {
+		if got := drawsPreview(strings.Fields(line)); got != want {
+			t.Errorf("%q: %v", line, got)
+		}
+	}
+}
+
 func TestLook(t *testing.T) {
 	ctx, dir := context.Background(), t.TempDir()
 	want := bytes.Repeat([]byte("0123456789abcdef"), 20000) // 320000 bytes

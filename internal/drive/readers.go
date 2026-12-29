@@ -82,6 +82,19 @@ func kindOf(args []string) reader {
 	return kind
 }
 
+// drawsPreview knows the jobs desktops give to any program that can read a kind
+// of file, such as ffmpeg, by where the picture goes or what the file is called.
+func drawsPreview(args []string) bool {
+	return slices.ContainsFunc(args, func(a string) bool {
+		for _, sign := range []string{"gnome-desktop-file-to-thumbnail", "desktop_thumbnail", "/.cache/thumbnails/"} {
+			if strings.Contains(a, sign) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 // commandLines gives those of a program and of the ones that started it. pid
 // may be that of a thread. A Flatpak does not see the programs of the system.
 const commandLines = `p=$1; for i in 1 2 3; do tr '\0' '\037' < /proc/$p/cmdline; echo; p=$(sed -n 's/^PPid:[^0-9]*//p' /proc/$p/status); [ "${p:-0}" -gt 1 ] || break; done`
@@ -96,7 +109,11 @@ func identify(ctx context.Context, pid uint32) reader {
 	out, _ := exec.CommandContext(ctx, args[0], args[1:]...).Output()
 	kind := wants
 	for i, line := range strings.Split(string(out), "\n") {
-		k := kindOf(strings.FieldsFunc(line, func(r rune) bool { return r == '\037' }))
+		args := strings.FieldsFunc(line, func(r rune) bool { return r == '\037' })
+		k := kindOf(args)
+		if drawsPreview(args) {
+			k = previews
+		}
 		// What a file manager starts opens files for the user, but a helper of a
 		// program that draws previews does the same as that program.
 		if i == 0 || k == previews {

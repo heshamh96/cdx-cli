@@ -25,6 +25,8 @@ type Transfer struct {
 	// A download that a pause cut off, and one that Cancel can end.
 	Paused     bool `json:"paused,omitempty"`
 	Cancelable bool `json:"cancelable,omitempty"`
+	// An app read only a part of it. Done says how much is on this device.
+	Partial bool `json:"partial,omitempty"`
 }
 
 type Activity struct {
@@ -38,6 +40,10 @@ type Activity struct {
 }
 
 const recentMax = 10
+
+// An app that jumps around in a video ends many transfers of one file. They
+// must not push out what else has finished.
+func init() { accounting.MaxCompletedTransfers = 500 }
 
 // tracker follows the transfers cdx does itself, for the drive in Finder.
 type tracker struct {
@@ -153,17 +159,30 @@ func (d *Drive) Activity() *Activity {
 	}
 	a.Transfers = append(a.Transfers, moved...)
 	d.describeFetches(a)
-	for _, s := range stats.Transferred() {
-		if s.Checked || s.What != "transferring" || errors.Is(s.Error, context.Canceled) || halted(s.Error) {
+	looked := map[string]bool{}
+	ended := stats.Transferred()
+	slices.SortStableFunc(ended, func(x, y accounting.TransferSnapshot) int { return y.CompletedAt.Compare(x.CompletedAt) })
+	for _, s := range ended {
+		if s.Checked || s.What != "transferring" {
 			continue
 		}
-		if s.DstFs == "" && d.native == nil && s.Error == nil && s.Bytes < s.Size {
-			if m := d.meta(s.Name); m == nil || m.present() < m.Size {
-				continue // only a part of it was read, or it was cancelled
-			}
-		}
 		t := Transfer{Path: s.Name, Direction: direction(s.DstFs), Size: s.Size, Done: s.Bytes, Ended: s.CompletedAt}
-		if s.Error != nil {
+		stopped := errors.Is(s.Error, context.Canceled) || halted(s.Error)
+		if s.DstFs == "" && d.native == nil && (stopped || s.Error == nil && s.Bytes < s.Size) {
+			// It came in several parts, or an app needed only some of it.
+			if looked[s.Name] {
+				continue
+			}
+			looked[s.Name] = true
+			m := d.meta(s.Name)
+			if m == nil || m.present() == 0 || d.wasCancelled(s.Name) {
+				continue
+			}
+			t.Size, t.Done = m.Size, min(m.present(), m.Size)
+			t.Partial = t.Done < t.Size
+		} else if stopped {
+			continue
+		} else if s.Error != nil {
 			t.Error = s.Error.Error()
 		}
 		a.Recent = append(a.Recent, t)

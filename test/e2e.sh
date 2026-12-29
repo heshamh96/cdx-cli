@@ -46,6 +46,8 @@ t_look() { # Looking at a folder downloads nothing; opening and copying do.
   for i in 1 2 3 note; do
     as /usr/bin/nautilus head -c 4096 "$MNT/pics/$i" | cmp - <(head -c 4096 "$CLOUD/pics/$i") || fail "wrong start of $i"
     as gdk-pixbuf-thumbnailer cat "$MNT/pics/$i" >/dev/null 2>&1 && fail "a preview could read $i"
+    # Desktops also give this job to programs that play videos.
+    as ffmpeg cat "$MNT/pics/$i" "$HOME/.cache/thumbnails/x.png" 2>/dev/null | cmp -s - "$CLOUD/pics/$i" && fail "a player drew a preview of $i"
     as file cat "$MNT/pics/$i" | cmp - "$CLOUD/pics/$i" || fail "file read something else in $i"
   done
   sleep 2; [ "$(status_of pics | sort -u)" = online ] || fail "looking downloaded: $("$CDX" ls d:pics)"
@@ -179,7 +181,7 @@ t_signin() {
   wait_for 20 "$port"
   "$CDX" --json login google --name two --client-id x --client-secret y --no-browser 2>"$HOMEDIR/two" & local two=$!
   wait_for 20 '! kill -0 '$one' 2>/dev/null'; grep -q "another sign-in" "$HOMEDIR/one" || fail "the old one did not say why"
-  wait_for 20 'grep -q "auth?state" "$HOMEDIR/two"'; eval "$port" || fail "the new one is not waiting"
+  wait_for 20 'grep -q "[?&]state=" "$HOMEDIR/two"'; eval "$port" || fail "the new one is not waiting"
   # The app is closed: its sign-in must not stay behind.
   kill $two; wait $two 2>/dev/null
   (trap '' TERM; "$CDX" --json login google --name three --client-id x --client-secret y --no-browser 2>"$HOMEDIR/three" & sleep 3)
@@ -323,12 +325,19 @@ t_busy() {
   kill $p
 }
 t_activity() {
-  head -c 40000000 /dev/urandom > "$CLOUD/big.bin"; start
+  head -c 40000000 /dev/urandom > "$CLOUD/big.bin"; head -c 400000000 /dev/zero > "$CLOUD/film.mp4"; start
   "$CDX" activity --watch > "$HOMEDIR/act" & local p=$!
   cat "$MNT/big.bin" >/dev/null; cp "$CLOUD/big.bin" "$MNT/up.bin"
   wait_for 30 '"$CDX" activity | grep -q "uploaded up.bin"'
   "$CDX" activity | grep -q "downloaded big.bin" || fail "download not listed: $("$CDX" activity)"
   "$CDX" --json activity | grep -q '"direction":"up"' || fail json
+  # Part of a big file, as a video that is closed early, stays in the list too,
+  # and jumping around in it does not push out what was finished before.
+  for i in $(seq 0 5); do dd if="$MNT/film.mp4" of=/dev/null bs=1000 count=1 skip=$((i * 60000)) 2>/dev/null; done
+  wait_for 30 '"$CDX" activity | grep -q "partly downloaded .*film.mp4"'
+  [ "$("$CDX" activity | grep -c "film.mp4")" = 1 ] || fail "listed twice: $("$CDX" activity)"
+  "$CDX" activity | grep -q " downloaded big.bin" || fail "pushed out: $("$CDX" activity)"
+  "$CDX" --json activity | grep -q '"partial":true' || fail "partial json"
   kill $p; grep -q "nothing on the way" "$HOMEDIR/act" || fail watch
 }
 t_errors() {

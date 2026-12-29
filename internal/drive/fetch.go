@@ -166,6 +166,13 @@ func (d *Drive) refile(from, to string) {
 	}
 }
 
+func (d *Drive) wasCancelled(p string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, was := d.fetches.stopped[p]
+	return was
+}
+
 func (d *Drive) isFetching(p string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()

@@ -79,6 +79,9 @@ func describe(vs []activityView) string {
 			if t.Error != "" {
 				what = "could not finish " + word[t.Direction]
 			}
+			if t.Partial {
+				what = fmt.Sprintf("partly %s (%s of %s)", what, size(t.Done), size(t.Size))
+			}
 			fmt.Fprintf(&b, "%s: %s %s at %s\n", v.Name, what, t.Path, t.Ended.Local().Format("15:04"))
 		}
 	}
