@@ -27,6 +27,7 @@ type Account struct {
 	PausedTo   time.Time `json:"pausedTo,omitzero"` // no syncing until then; Forever: until resumed
 	Kept       []string  `json:"kept"`
 	Fetch      []string  `json:"fetch,omitempty"` // to download once, until they are here
+	Full       bool      `json:"full"`            // OneDrive: folders of other people were allowed too
 	Root       string    `json:"root,omitempty"`  // development provider only
 }
 

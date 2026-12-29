@@ -431,6 +431,7 @@ func launchAgent(name string, args []string) string {
   <key>ProgramArguments</key><array>
 %s  </array>
   <key>RunAtLoad</key><true/>
+  <key>AssociatedBundleIdentifiers</key><string>net.meta-thinking.cloud-drive-x</string>
   <key>StandardErrorPath</key><string>%s</string>
 </dict></plist>
 `, name, b.String(), esc.Replace(state.LogFile(name)))

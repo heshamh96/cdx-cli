@@ -14,7 +14,7 @@ Prefer windows and buttons? [Cloud-Drive-X](https://github.com/heshamh96/Cloud-D
 ## Install
 
 - **Homebrew**, on Mac and Linux: `brew install meta-thinking/tap/cdx`
-- **Flatpak:** `flatpak install https://heshamh96.github.io/cdx-cli/cdx.flatpakref`, then run it as `flatpak run net.meta_thinking.cdx`
+- **Flatpak:** `flatpak install https://meta-thinking.github.io/flatpak/cdx.flatpakref`, then run it as `flatpak run net.meta_thinking.cdx`
 - Or a single program from [Releases](https://github.com/heshamh96/cdx-cli/releases/latest).
 
 ## Use
@@ -38,6 +38,7 @@ cdx copy google:report.pdf onedrive:Work      # between drives
 cdx copy -r google:Photos onedrive:Backup     # a whole folder
 cdx migrate -r google:Archive onedrive:       # very large folders, in the background
 cdx autostart google on
+cdx update                  # install the newest version; --check only looks
 ```
 
 Drives are named after the account, so several accounts are easy to tell apart and never look like the official apps' folders:
@@ -46,6 +47,12 @@ Drives are named after the account, so several accounts are easy to tell apart a
 ~/cdx-you@gmail.com-Gdrive
 ~/cdx-you@outlook.com-onedrive
 ```
+
+## OneDrive at work or school
+
+cdx asks for access to everything you can open, so that folders others shared with you work too. If Microsoft says that an admin must approve this, `cdx login onedrive --limited` asks for your own files only. Some companies block every new app; [this page](https://cdx.meta-thinking.net/work) has a link their admin can use. Once more is allowed, `cdx login onedrive --again <account>` adds the shared folders.
+
+## Paths
 
 Every path can be `account:path` or a real path inside the drive folder. Add `--json` to any command for scripts.
 

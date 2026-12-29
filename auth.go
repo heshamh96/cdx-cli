@@ -26,6 +26,7 @@ import (
 	"github.com/rclone/rclone/fs/rc"
 	"github.com/rclone/rclone/lib/oauthutil"
 
+	"github.com/heshamh96/cdx-cli/internal/service"
 	"github.com/heshamh96/cdx-cli/internal/state"
 )
 
@@ -67,7 +68,8 @@ func initConfig() error {
 
 type loginOptions struct {
 	name, folder, id, secret, root string
-	noBrowser                      bool
+	noBrowser, limited             bool
+	again                          string // an account to sign in to once more
 }
 
 func login(ctx context.Context, kind string, o loginOptions) (*state.Account, error) {
@@ -113,11 +115,14 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 			opt.NonInteractive = true
 			params["config_is_local"] = "true"
 			params["auth_url"] = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?prompt=select_account"
-			// Only the user's own files, and User.Read to learn the email. Many
-			// companies let nobody but an admin approve the permissions ending in
-			// .All that rclone asks for; without them, folders of other people
-			// that were added to this OneDrive may not open.
-			params["access_scopes"] = "User.Read Files.ReadWrite offline_access"
+			// Everything this person can open, and User.Read to learn the email.
+			// Some companies let only an admin approve a permission ending in
+			// .All; there, --limited asks for the person's own files alone.
+			a.Full = !o.limited
+			params["access_scopes"] = "User.Read Files.ReadWrite.All offline_access"
+			if o.limited {
+				params["access_scopes"] = "User.Read Files.ReadWrite offline_access"
+			}
 		}
 		if kind == "google" {
 			params["auth_url"] = "https://accounts.google.com/o/oauth2/auth?prompt=select_account"
@@ -135,6 +140,9 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 			if o.noBrowser {
 				fmt.Fprintln(os.Stderr, "Open this address in a browser on this computer:\n"+u)
 				return nil
+			}
+			if kind == "onedrive" && !o.limited {
+				fmt.Fprintln(os.Stderr, "If Microsoft says that an admin must approve, press Ctrl+C and add --limited to the command: that asks for your own files only.")
 			}
 			fmt.Fprintln(os.Stderr, "Sign in with your browser. If it doesn't open, go to:\n"+u)
 			return openBrowser(u)
@@ -174,6 +182,9 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 			config.SaveConfig()
 		}
 	}
+	if o.again != "" {
+		return a, nil
+	}
 	if a.Mountpoint, err = driveFolder(o.folder, a.Email, p.suffix); err == nil {
 		err = state.Update(func(s *state.State) error {
 			for _, b := range s.Accounts {
@@ -190,6 +201,49 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 		return nil, err
 	}
 	return a, nil
+}
+
+// loginAgain renews the sign-in of an account and keeps everything else.
+func loginAgain(ctx context.Context, kind string, o loginOptions) error {
+	st, err := state.Load()
+	if err != nil {
+		return err
+	}
+	old, err := st.Get(o.again)
+	if err != nil {
+		return err
+	}
+	if old.Provider != kind || kind == "local" {
+		return fmt.Errorf("%s is not a %s account", o.again, kind)
+	}
+	o.name = "again-" + fmt.Sprint(os.Getpid())
+	a, err := login(ctx, kind, o)
+	if err != nil {
+		return err
+	}
+	defer func() { config.DeleteRemote(o.name); config.SaveConfig() }()
+	if a.Email != old.Email {
+		return fmt.Errorf("you signed in as %s, but this drive belongs to %s; choose that account", a.Email, old.Email)
+	}
+	// A running drive holds the old sign-in and would write it back.
+	was := service.Running(old.Name)
+	if err := service.Down(old.Name); err != nil {
+		return err
+	}
+	for _, k := range []string{"client_id", "client_secret", "access_scopes", "token"} {
+		config.FileSetValue(old.Name, k, config.GetValue(o.name, k))
+	}
+	config.SaveConfig()
+	if err := state.UpdateAccount(old.Name, func(b *state.Account) error { b.Full = a.Full; return nil }); err != nil {
+		return err
+	}
+	if was {
+		if err := service.Up(old.Name); err != nil {
+			return err
+		}
+	}
+	old.Full = a.Full
+	return say(old, "Signed in to %s again", old.Name)
 }
 
 // claimSignIn makes this the only sign-in that waits for the browser: all use

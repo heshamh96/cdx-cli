@@ -179,6 +179,9 @@ func newRoot() *cobra.Command {
 
 	var lo loginOptions
 	li := &cobra.Command{Use: "login <google|onedrive>", Short: "Sign in and add an account", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error {
+		if lo.again != "" {
+			return loginAgain(c.Context(), args[0], lo)
+		}
 		a, err := login(c.Context(), args[0], lo)
 		if err != nil {
 			return err
@@ -195,6 +198,8 @@ func newRoot() *cobra.Command {
 	f.StringVar(&lo.id, "client-id", "", "use your own app keys")
 	f.StringVar(&lo.secret, "client-secret", "", "secret for --client-id")
 	f.BoolVar(&lo.noBrowser, "no-browser", false, "print the sign-in address instead of opening it")
+	f.BoolVar(&lo.limited, "limited", false, "OneDrive: ask only for your own files, for companies that allow no more")
+	f.StringVar(&lo.again, "again", "", "sign in again to this account, for example to allow shared folders")
 	f.StringVar(&lo.root, "root", "", "")
 	_ = f.MarkHidden("root")
 
@@ -552,6 +557,6 @@ a second, such as 2M or 500K, or off. Without flags it shows the limits.`, Args:
 		pathCmd("download", "Make a file or folder available offline", download("/download", "%s is being downloaded")),
 		pathCmd("keep", "Always keep a file or folder on this device", download("/keep", "%s will stay on this device")),
 		pathCmd("unkeep", "Stop always keeping a file or folder", simple("/unkeep", "%s may now be removed locally when space is needed")),
-		link, del, cp, migrateCmd(), menuCmd(), limit, parallel, speed, auto, open, serve)
+		link, del, cp, migrateCmd(), menuCmd(), limit, parallel, speed, auto, open, updateCmd(), serve)
 	return root
 }

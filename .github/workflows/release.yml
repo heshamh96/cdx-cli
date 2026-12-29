@@ -1,14 +1,13 @@
 # Builds the Linux downloads of cdx and Cloud-Drive-X with the real sign-in keys.
-# Started by hand. It publishes nothing, unless "publish" is on: then the update
-# address that installed Flatpaks look at gets the new version.
+# Started by hand. It publishes nothing: packaging/flatpak/publish.sh puts a
+# finished build on the update address that installed Flatpaks look at.
 name: Release build
 on:
   workflow_dispatch:
     inputs:
       version: {description: "Version, such as 0.1.0", required: true}
-      publish: {description: "Put it on the update address", type: boolean, default: false}
 permissions: {contents: read}
-env: {UPDATES: "https://heshamh96.github.io/cdx-cli"}
+env: {UPDATES: "https://meta-thinking.github.io/flatpak"}
 jobs:
   linux:
     strategy: {fail-fast: false, matrix: {include: [{os: ubuntu-24.04, arch: x86_64, go: amd64}, {os: ubuntu-24.04-arm, arch: aarch64, go: arm64}]}}
@@ -98,13 +97,6 @@ jobs:
           if grep -i "end-of-life" log; then exit 1; fi
           flatpak run --command=cdx net.meta_thinking.CloudDriveX --version | grep -F "${{ inputs.version }}"
           flatpak remote-ls --user --columns=application,arch by-hand | grep CloudDriveX
-      - uses: actions/upload-pages-artifact@v4
-        with: {path: site}
-  publish:
-    if: inputs.publish
-    needs: updates
-    runs-on: ubuntu-24.04
-    permissions: {pages: write, id-token: write}
-    environment: {name: github-pages}
-    steps:
-      - uses: actions/deploy-pages@v4
+      - run: tar cf site.tar -C site .
+      - uses: actions/upload-artifact@v4
+        with: {name: site, path: site.tar, retention-days: 30}

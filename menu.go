@@ -352,7 +352,11 @@ func notify(msg string) {
 		_ = exec.Command("osascript", "-e", "on run argv", "-e", `display notification (item 1 of argv) with title "cdx"`, "-e", "end run", msg).Run()
 		return
 	}
-	_ = service.Host("notify-send", "--app-name=cdx", "cdx", msg).Run()
+	name, icon := "cdx", "folder-remote"
+	if os.Getenv("FLATPAK_ID") == appID {
+		name, icon = "Cloud-Drive-X", appID
+	}
+	_ = service.Host("notify-send", "--app-name="+name, "--icon="+icon, name, msg).Run()
 }
 
 func clipboard(s string) error {
