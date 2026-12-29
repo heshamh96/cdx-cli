@@ -55,6 +55,7 @@ jobs:
           cp src-tauri/target/release/{cloud-drive-x,cdx} ../packaging/flatpak/fusermount3 packaging/flatpak/bin/
           cd .. && flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse --gpg-sign="$SIGN_ID" --repo=repo build-app app/packaging/flatpak/net.meta_thinking.CloudDriveX.yml
           flatpak build-bundle repo "out/Cloud-Drive-X-$VERSION-${{ matrix.arch }}.flatpak" net.meta_thinking.CloudDriveX --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo --repo-url="$UPDATES/repo" --gpg-keys=packaging/flatpak/updates.gpg
+      - run: bash test/server.sh ./cdx
       - run: test/flatpak.sh out/cdx-*.flatpak net.meta_thinking.cdx
       - run: rm -rf ~/flatpak-cloud && test/flatpak.sh out/Cloud-Drive-X-*.flatpak net.meta_thinking.CloudDriveX
       - uses: actions/upload-artifact@v4

@@ -48,6 +48,15 @@ Drives are named after the account, so several accounts are easy to tell apart a
 ~/cdx-you@outlook.com-onedrive
 ```
 
+## On a server without a screen
+
+cdx does everything the Cloud-Drive-X app does, so it needs no desktop:
+
+- `cdx login google` prints an address. Open it on any phone or computer, sign in, then paste the address of the last page back into the terminal.
+- `cdx autostart google on` starts the drive with the computer, also before anyone logs in.
+- `cdx update` replaces cdx with the newest version. `cdx up` then moves the running drives to it.
+- On Linux it needs `fuse3` (`sudo apt install fuse3`).
+
 ## OneDrive at work or school
 
 cdx asks for access to everything you can open, so that folders others shared with you work too. If Microsoft says that an admin must approve this, `cdx login onedrive --limited` asks for your own files only. Some companies block every new app; [this page](https://cdx.meta-thinking.net/work) has a link their admin can use. Once more is allowed, `cdx login onedrive --again <account>` adds the shared folders.
@@ -87,7 +96,7 @@ Signing in adds cdx actions to your file manager: make available offline, free u
 
 ## Markers
 
-A green circle with a check means a file, or everything in a folder, is on this device. A cloud means it is online.
+A green circle with a check means a file, or everything in a folder, is on this device. A green ring with a check means a folder is partly on this device. A cloud means it is online only.
 
 - **Finder**: when Cloud-Drive-X is installed. Drives then appear under *Locations*.
 - **GNOME Files, Nemo and Caja**: with `nautilus-python`, `nemo-python` or `python-caja` installed. `cdx menu setup` installs it for GNOME Files, after your system asks for your password, and restarts Files.
@@ -97,7 +106,6 @@ A green circle with a check means a file, or everything in a folder, is on this 
 
 - `copy` never replaces a different file unless you add `--overwrite`. Repeating an interrupted copy skips what is done.
 - Google Docs, Sheets and Slides are copied as Word, Excel and PowerPoint files.
-
 - `free` never removes a file that is open or not fully uploaded.
 
 ## How it works

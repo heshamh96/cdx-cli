@@ -1,0 +1,34 @@
+#!/bin/bash
+# cdx on a server: a user who only logs in over SSH, and a drive that starts
+# before anyone does. Needs sudo and an SSH server; made for the release build.
+#   test/server.sh <cdx program>
+set -euo pipefail
+sudo useradd -m -s /bin/bash cdxsrv
+sudo install -m 755 "$1" /usr/local/bin/cdx
+ssh-keygen -q -t ed25519 -N "" -f key
+sudo install -d -m 700 -o cdxsrv /home/cdxsrv/.ssh
+sudo install -m 600 -o cdxsrv key.pub /home/cdxsrv/.ssh/authorized_keys
+sudo systemctl start ssh
+on() { ssh -i key -o StrictHostKeyChecking=accept-new -o BatchMode=yes cdxsrv@localhost "$@"; }
+on 'mkdir cloud && echo hello > cloud/a.txt && CDX_DEV=1 cdx login local --name srv --root ~/cloud'
+on 'cdx autostart srv on' | tee said
+grep -q "also before you log in" said
+on 'loginctl show-user cdxsrv -p Linger' | grep -qx Linger=yes
+id=$(id -u cdxsrv)
+# As after a restart of the computer: nobody is logged in, and the user's
+# programs start anew.
+sudo loginctl terminate-user cdxsrv || true
+sleep 3
+sudo systemctl restart "user@$id"
+for i in $(seq 40); do
+  folder=$(sudo ls /home/cdxsrv | grep '^cdx-' || true)
+  sudo grep -q " /home/cdxsrv/$folder " /proc/mounts && [ -n "$folder" ] && break
+  [ "$i" = 40 ] && { sudo -u cdxsrv XDG_RUNTIME_DIR=/run/user/$id systemctl --user status cdx-srv; exit 1; }
+  sleep 0.5
+done
+[ "$(who | grep -c cdxsrv)" = 0 ]
+[ "$(on "cat $folder/a.txt")" = hello ]
+on "echo new > $folder/b.txt; for i in \$(seq 30); do [ -f cloud/b.txt ] && exit; sleep 1; done; exit 1"
+# Killed, it comes back, although the old mount is still there.
+on 'pkill -9 -f "cdx serve srv"; sleep 1; for i in $(seq 40); do cat cdx-*/a.txt 2>/dev/null && exit; sleep 1; done; exit 1' | grep -q hello
+echo "server test passed"

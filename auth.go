@@ -138,12 +138,11 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 		openBrowser := oauthutil.OpenURL
 		oauthutil.OpenURL = func(u string) error {
 			fmt.Fprintln(os.Stderr, "cdx can see, change and delete the files in this drive, so that they work as a folder. Files and sign-in go only between this computer and the cloud service, never to us. Privacy policy: https://cdx.meta-thinking.net/privacy.html")
-			if o.noBrowser {
-				fmt.Fprintln(os.Stderr, "Open this address in a browser on this computer:\n"+u)
-				return nil
-			}
 			if kind == "onedrive" && !o.limited {
 				fmt.Fprintln(os.Stderr, "If Microsoft says that an admin must approve, press Ctrl+C and add --limited to the command: that asks for your own files only.")
+			}
+			if o.noBrowser || headless() {
+				return signInElsewhere(u)
 			}
 			fmt.Fprintln(os.Stderr, "Sign in with your browser. If it doesn't open, go to:\n"+u)
 			return openBrowser(u)
@@ -154,6 +153,7 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 		}
 		_, err = config.CreateRemote(ctx, o.name, p.backend, params, opt)
 		signedIn()
+		stopTyping()
 		defer answerLate(err)()
 		if err != nil {
 			config.DeleteRemote(o.name)
@@ -312,6 +312,7 @@ func claimSignIn(cleanup func()) (done func(), err error) {
 			newer := err == nil && string(now) != mine
 			if newer || (asJSON && os.Getppid() != parent) {
 				cleanup()
+				stopTyping()
 				fmt.Fprintln(os.Stderr, "Stopped waiting for the browser: another sign-in started, or the app was closed.")
 				os.Exit(1)
 			}

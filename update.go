@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -31,7 +33,8 @@ const (
 )
 
 // updateInfo is what the app shows. How says who can install a new version:
-// "app" and "flatpak" are done here, "brew" by Homebrew, "" by hand.
+// "app", "flatpak" and "self" (the single program) are done here, "brew" by
+// Homebrew, "" by hand.
 type updateInfo struct {
 	Current   string `json:"current"`
 	Latest    string `json:"latest"`
@@ -69,8 +72,11 @@ func installedBy() (how, repo, exe string, err error) {
 		}
 		return "app", "Cloud-Drive-X", exe, nil
 	}
-	if strings.Contains(exe, "/Cellar/") {
+	switch {
+	case strings.Contains(exe, "/Cellar/"):
 		how = "brew"
+	case !strings.HasPrefix(exe, "/nix/"): // Nix keeps its programs read-only
+		how = "self"
 	}
 	return how, "cdx-cli", exe, nil
 }
@@ -215,6 +221,59 @@ func checkApp(ctx context.Context, app, v string) error {
 	return nil
 }
 
+// updateSelf replaces the single cdx program, such as on a server. The release's
+// list of checksums tells whether the download is whole.
+func updateSelf(ctx context.Context, exe, v string) error {
+	dir, err := os.MkdirTemp(filepath.Dir(exe), ".cdx-update-")
+	if err != nil {
+		return fmt.Errorf("you may not change %s; run: sudo %[1]s update", exe)
+	}
+	defer os.RemoveAll(dir)
+	name := fmt.Sprintf("cdx-%s-linux-%s.tar.gz", v, runtime.GOARCH)
+	if runtime.GOOS == "darwin" {
+		name = fmt.Sprintf("cdx-%s-mac-%s.zip", v, map[string]string{"arm64": "arm64", "amd64": "x64"}[runtime.GOARCH])
+	}
+	from, file, sums := releases+"cdx-cli/releases/download/v"+v+"/", filepath.Join(dir, name), filepath.Join(dir, "SHA256SUMS")
+	if err := errors.Join(fetch(ctx, from+"SHA256SUMS", sums), fetch(ctx, from+name, file)); err != nil {
+		return err
+	}
+	if err := checkSum(file, sums); err != nil {
+		return err
+	}
+	// Both kinds have the program at the top. bsdtar on a Mac reads zip files too.
+	if out, err := exec.CommandContext(ctx, "tar", "-xf", file, "-C", dir, "cdx").CombinedOutput(); err != nil {
+		return fmt.Errorf("the download could not be opened: %s", lastLine(out))
+	}
+	next := filepath.Join(dir, "cdx")
+	if out, err := exec.CommandContext(ctx, next, "--version").Output(); err != nil || strings.TrimSpace(string(out)) != "cdx version "+v {
+		return errors.New("the download does not run on this computer, so it was not installed")
+	}
+	return os.Rename(next, exe)
+}
+
+// checkSum compares a file with its line in a list made by sha256sum.
+func checkSum(file, list string) error {
+	b, err := os.ReadFile(list)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if w := strings.Fields(l); len(w) == 2 && strings.TrimPrefix(w[1], "*") == filepath.Base(file) && w[0] == hex.EncodeToString(h.Sum(nil)) {
+			return nil
+		}
+	}
+	return errors.New("the download is damaged, so it was not installed; try again")
+}
+
 func fetch(ctx context.Context, url, to string) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
@@ -275,6 +334,11 @@ func updateCmd() *cobra.Command {
 			var exe string
 			if _, _, exe, err = installedBy(); err == nil {
 				err = updateApp(c.Context(), bundle(exe), u.Latest)
+			}
+		case "self":
+			var exe string
+			if _, _, exe, err = installedBy(); err == nil {
+				err = updateSelf(c.Context(), exe, u.Latest)
 			}
 		case "brew":
 			if _, _, exe, _ := installedBy(); bundle(exe) != "" {
