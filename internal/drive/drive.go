@@ -2,6 +2,7 @@
 package drive
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,7 +25,9 @@ import (
 
 	"github.com/rclone/rclone/cmd/mountlib"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/lib/encoder"
 	"github.com/rclone/rclone/vfs"
 	"github.com/rclone/rclone/vfs/vfscache"
 	"github.com/rclone/rclone/vfs/vfscommon"
@@ -40,33 +43,38 @@ const (
 )
 
 type Drive struct {
-	sizes   sizes
-	renames renames
-	track   tracker
-	meter   meter
-	metered bool
-	moves   movers
-	hold    hold
-	link    *link
-	lists   *listings                  // only of a mounted drive
-	other   func(account, path string) // refreshes a drive that a move changed
-	Name    string
-	fs      fs.Fs
-	vfs     *vfs.VFS
-	cache   *vfscache.Cache
-	mnt     *mountlib.MountPoint
-	native  *native // set instead of the three above on macOS with the app
-	keepMu  sync.Mutex
-	kick    chan struct{}
-	whole   map[string]bool      // kept folders that are fully here; guarded by mu
-	missing map[string]time.Time // kept paths that are gone; guarded by keepMu
-	mu      sync.Mutex
-	fetches fetches
-	readers readers
-	running context.Context    // of Run
-	tending context.CancelFunc // interrupts the downloads of kept files
-	lastErr string
-	busy    string
+	sizes    sizes
+	renames  renames
+	track    tracker
+	meter    meter
+	metered  bool
+	moves    movers
+	hold     hold
+	link     *link
+	history  *history
+	guard    guard
+	bin      bin
+	provider string
+	cloudAt  string                     // instead of the real cloud, in tests
+	lists    *listings                  // only of a mounted drive
+	other    func(account, path string) // refreshes a drive that a move changed
+	Name     string
+	fs       fs.Fs
+	vfs      *vfs.VFS
+	cache    *vfscache.Cache
+	mnt      *mountlib.MountPoint
+	native   *native // set instead of the three above on macOS with the app
+	keepMu   sync.Mutex
+	kick     chan struct{}
+	whole    map[string]bool      // kept folders that are fully here; guarded by mu
+	missing  map[string]time.Time // kept paths that are gone; guarded by keepMu
+	mu       sync.Mutex
+	fetches  fetches
+	readers  readers
+	running  context.Context    // of Run
+	tending  context.CancelFunc // interrupts the downloads of kept files
+	lastErr  string
+	busy     string
 }
 
 type Entry struct {
@@ -153,13 +161,17 @@ func Open(ctx context.Context, a *state.Account) (*Drive, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &Drive{Name: a.Name, fs: f, kick: make(chan struct{}, 1), missing: map[string]time.Time{}}
+	d := &Drive{Name: a.Name, provider: a.Provider, history: openHistory(a.Name), fs: f, kick: make(chan struct{}, 1), missing: map[string]time.Time{}}
 	rememberRoot(ctx, a.Name, f)
 	d.link = newLink(a.Provider)
+	if at := config.GetValue(a.Name, "tenant_url"); at != "" {
+		d.cloudAt = strings.TrimRight(at, "/") + "/" + cmp.Or(config.GetValue(a.Name, "tenant_api_version"), "v2.0")
+	}
 	d.metered = d.watch(f)
 	d.waitToNotify()
 	d.link.lost(ctx) // does it start without the internet?
 	d.setHold(a.IsPaused())
+	d.loadResting(a)
 	d.followRenames()
 	return d, nil
 }
@@ -302,11 +314,18 @@ func (d *Drive) Mount(mountpoint, label string) error {
 		// Finder would list the server, "localhost". The sidebar gets the folder.
 		mo.ExtraOptions = append(slices.Clone(mo.ExtraOptions), "nobrowse")
 	}
+	d.mendAll()
 	d.mnt = mountlib.NewMountPoint(fn, mountpoint, d.fs, &mo, &vo)
 	if _, err := d.mnt.Mount(); err != nil {
 		return err
 	}
 	return d.attach(d.mnt.VFS)
+}
+
+// mendAll repairs this drive's part of the cache.
+func (d *Drive) mendAll() {
+	root := strings.Trim(filepath.ToSlash(d.fs.Root()), "/")
+	d.mend(config.GetCacheDir(), filepath.Join(d.fs.Name(), filepath.FromSlash(encoder.OS.FromStandardPath(root))))
 }
 
 // Wait blocks until the drive is unmounted, including from a file manager.
@@ -436,6 +455,8 @@ func (d *Drive) fileStatus(p string, size int64) string {
 		return "online"
 	case m.Dirty:
 		return "uploading"
+	case m.present() >= size && m.Size == size && d.isFetching(p) && d.isDoubted(p):
+		return "downloading" // being checked
 	case m.present() >= size && m.Size == size:
 		return "local"
 	case m.present() == 0:
@@ -694,6 +715,7 @@ func (d *Drive) Download(p string) error {
 		return err
 	}
 	d.wanted(p)
+	d.unrest(p)
 	err := state.UpdateAccount(d.Name, func(a *state.Account) error {
 		if !a.IsWanted(p) {
 			a.Fetch = append(slices.DeleteFunc(a.Fetch, func(k string) bool { return state.Under(k, p) }), p)
@@ -920,7 +942,9 @@ func (d *Drive) download(ctx context.Context, p string) error {
 		e := n.DirEntry()
 		unsized := e != nil && e.Size() < 0
 		if m.Dirty || ((unsized || m.Size == n.Size()) && m.present() >= m.Size && m.ModTime.Equal(n.ModTime())) {
-			return nil
+			if err := d.check(ctx, p); !errors.Is(err, errDifferent) {
+				return err
+			}
 		}
 	}
 	// It may have been freed or unkept while a large folder was downloading.
@@ -934,6 +958,26 @@ func (d *Drive) download(ctx context.Context, p string) error {
 	if d.isFetching(p) {
 		return errTwice
 	}
+	for try, had := 0, int64(-1); ; try++ {
+		err := d.fetchOnce(ctx, p, n)
+		have := d.have(p)
+		if have > had {
+			try = 0 // it goes on, though in pieces
+		}
+		had = max(have, 0)
+		if err == nil || try == 4 || ctx.Err() != nil || !d.isCut(p) && !errors.Is(err, errDifferent) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Second << try):
+		}
+	}
+}
+
+// fetchOnce downloads what is missing of one file.
+func (d *Drive) fetchOnce(ctx context.Context, p string, n vfs.Node) error {
 	w, end, err := d.fetching(ctx, p, n.Size(), true)
 	if err != nil {
 		return err // paused, cancelled or on its way already
@@ -951,7 +995,10 @@ func (d *Drive) download(ctx context.Context, p string) error {
 	_, err = io.Copy(io.Discard, until{w, h})
 	quiet()
 	have := d.have(p)
-	return end(have, errors.Join(err, h.Close()))
+	if err = errors.Join(err, h.Close()); err == nil {
+		err = d.check(w, p) // only then it counts as here
+	}
+	return end(have, err)
 }
 
 func (d *Drive) enforceLimit(a *state.Account) {
@@ -1064,6 +1111,10 @@ func (d *Drive) Run(ctx context.Context) {
 		go d.native.watch(ctx)
 	}
 	go d.watchPause(ctx)
+	go d.remember(ctx)
+	if d.native == nil {
+		go d.watchOver(ctx)
+	}
 	go d.followLink(ctx)
 	go Throttle(ctx, d.moving)
 	t := time.NewTicker(time.Minute)

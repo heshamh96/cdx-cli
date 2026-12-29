@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -54,6 +55,32 @@ func syncNow(name string) error {
 	return service.Call(name, "POST", "/sync", "", nil)
 }
 
+// oneFile lets pause and resume also take a file that is being downloaded.
+func oneFile(c *cobra.Command, route, done string) *cobra.Command {
+	drives := c.RunE
+	c.Use = strings.Replace(c.Use, "[account]", "[account or file]", 1)
+	c.RunE = func(c *cobra.Command, args []string) error {
+		if len(args) == 0 || state.ValidName(args[0]) == nil {
+			return drives(c, args)
+		}
+		n, p, err := target(args[0])
+		if err != nil {
+			return err
+		}
+		if p == "" {
+			return drives(c, []string{n})
+		}
+		if c.Flags().Changed("for") {
+			return errors.New("--for is for whole drives; a file waits until: cdx resume")
+		}
+		if err := service.Call(n, "POST", route, p, nil); err != nil {
+			return err
+		}
+		return say(map[string]bool{"ok": true}, done, p)
+	}
+	return c
+}
+
 func pauseCmd() *cobra.Command {
 	var hold time.Duration
 	c := each("pause", "Pause syncing for some time, or until you resume", "%s is paused", func(n string) error {
@@ -68,8 +95,11 @@ Changes on this device stay here and are sent after the pause. Moves, synced
 folders and files to keep wait too. Nothing downloads in the meantime, so files
 that are online only do not open. Commands such as ls, delete and free work.
 
-Without --for, the pause lasts until: cdx resume`
-	c.Example = "  cdx pause --for 2h\n  cdx pause google --for 24h\n  cdx pause"
+Without --for, the pause lasts until: cdx resume
+
+For a file that is being downloaded, only that download pauses. It goes on where
+it was, and other files go first.`
+	c.Example = "  cdx pause --for 2h\n  cdx pause google --for 24h\n  cdx pause\n  cdx pause google:Films/trip.mp4   only this download"
 	c.Flags().DurationVar(&hold, "for", 0, "how long, such as 30m, 2h or 24h")
 	c.PreRunE = func(c *cobra.Command, _ []string) error {
 		if c.Flags().Changed("for") && hold < time.Second {
@@ -77,5 +107,5 @@ Without --for, the pause lasts until: cdx resume`
 		}
 		return nil
 	}
-	return c
+	return oneFile(c, "/rest", "%s is paused")
 }

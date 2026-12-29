@@ -22,6 +22,8 @@ type fetches struct {
 	live    []*fetch
 	held    map[string]Transfer  // by path; go on after the pause
 	stopped map[string]time.Time // cancelled by the user
+	resting map[string]rested    // paused by the user, each by itself
+	cut     map[string]Transfer  // broke off, and go on by themselves
 }
 
 type fetch struct {
@@ -31,6 +33,7 @@ type fetch struct {
 	auto      bool // only because it is kept
 	waiting   bool // for its turn
 	cancelled bool // by the user
+	rested    bool // paused by the user
 }
 
 // errTwice: another download of the same file is under way.
@@ -48,6 +51,14 @@ func (d *Drive) fetching(ctx context.Context, p string, size int64, auto bool) (
 		over()
 		return nil, nil, errCancelled
 	}
+	if r, was := d.fetches.resting[p]; was {
+		if auto || time.Since(r.at) < 3*time.Second {
+			over()
+			return nil, nil, errPaused
+		}
+		delete(d.fetches.resting, p) // somebody opens it
+		go func() { _ = d.saveResting() }()
+	}
 	if !ok {
 		if _, held := d.fetches.held[p]; auto && !held {
 			d.keepHeld(Transfer{Path: p, Direction: "down", Size: size})
@@ -56,6 +67,7 @@ func (d *Drive) fetching(ctx context.Context, p string, size int64, auto bool) (
 	}
 	delete(d.fetches.stopped, p)
 	delete(d.fetches.held, p)
+	delete(d.fetches.cut, p)
 	mine, cancel := context.WithCancel(w)
 	f := &fetch{path: p, size: size, cancel: cancel, auto: auto}
 	d.fetches.live = append(d.fetches.live, f)
@@ -71,9 +83,20 @@ func (d *Drive) fetching(ctx context.Context, p string, size int64, auto bool) (
 			return nil
 		case f.cancelled:
 			return errCancelled
+		case f.rested:
+			if r, ok := d.fetches.resting[f.path]; ok && done > r.Done {
+				r.Done = done
+				d.fetches.resting[f.path] = r
+			}
+			return errPaused
 		case cut:
 			d.keepHeld(Transfer{Path: f.path, Direction: "down", Size: size, Done: done})
 			return errPaused
+		case ctx.Err() == nil && (f.auto || d.Offline()):
+			t := Transfer{Path: f.path, Direction: "down", Size: size, Done: done}
+			if d.later(t); !f.auto {
+				go d.goOn(t)
+			}
 		}
 		return err
 	}, nil
@@ -128,6 +151,25 @@ func (d *Drive) halt(p string, onlyAuto bool) (n int) {
 			n++
 		}
 	}
+	for h := range d.fetches.cut {
+		if state.Under(h, p) {
+			delete(d.fetches.cut, h)
+			d.fetches.stopped[h] = time.Now()
+			n++
+		}
+	}
+	rested := false
+	for h := range d.fetches.resting {
+		if state.Under(h, p) {
+			delete(d.fetches.resting, h)
+			d.fetches.stopped[h] = time.Now()
+			rested = true
+			n++
+		}
+	}
+	if rested {
+		go func() { _ = d.saveResting() }()
+	}
 	return n
 }
 
@@ -156,6 +198,21 @@ func (d *Drive) refile(from, to string) {
 			delete(d.fetches.held, p)
 			t.Path = to + strings.TrimPrefix(p, from)
 			d.fetches.held[t.Path] = t
+		}
+	}
+	for p, t := range maps.Clone(d.fetches.cut) {
+		if state.Under(p, from) {
+			delete(d.fetches.cut, p)
+			t.Path = to + strings.TrimPrefix(p, from)
+			d.fetches.cut[t.Path] = t
+		}
+	}
+	for p, r := range maps.Clone(d.fetches.resting) {
+		if state.Under(p, from) {
+			delete(d.fetches.resting, p)
+			r.Path = to + strings.TrimPrefix(p, from)
+			d.fetches.resting[r.Path] = r
+			go func() { _ = d.saveResting() }()
 		}
 	}
 	for p, at := range maps.Clone(d.fetches.stopped) {
@@ -194,6 +251,12 @@ func (d *Drive) Cancel(p string) error {
 	d.mu.Lock()
 	found := slices.ContainsFunc(d.fetches.live, func(f *fetch) bool { return state.Under(f.path, p) })
 	for h := range d.fetches.held {
+		found = found || state.Under(h, p)
+	}
+	for h := range d.fetches.cut {
+		found = found || state.Under(h, p)
+	}
+	for h := range d.fetches.resting {
 		found = found || state.Under(h, p)
 	}
 	d.mu.Unlock()
@@ -239,6 +302,7 @@ func (d *Drive) describeFetches(a *Activity) {
 	for i, t := range a.Transfers {
 		a.Transfers[i].Cancelable = t.Cancelable || t.Direction == "down" && slices.ContainsFunc(d.fetches.live, func(f *fetch) bool { return f.path == t.Path })
 	}
+	d.describeResting(a)
 	held := slices.SortedFunc(maps.Values(d.fetches.held), func(x, y Transfer) int { return strings.Compare(x.Path, y.Path) })
 	for _, t := range held {
 		if !slices.ContainsFunc(a.Transfers, func(o Transfer) bool { return o.Direction == "down" && o.Path == t.Path }) {
@@ -315,10 +379,11 @@ func (d *Drive) have(p string) (n int64) {
 func (d *Drive) unblock(p string) {
 	d.mu.Lock()
 	_, cancelled := d.fetches.stopped[p]
+	_, rested := d.fetches.resting[p]
 	d.mu.Unlock()
 	if cancelled {
 		d.endReading(p, errCancelled)
-	} else if d.Paused() {
+	} else if rested || d.Paused() {
 		d.endReading(p, errPaused)
 	}
 }

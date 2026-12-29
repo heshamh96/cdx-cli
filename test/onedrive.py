@@ -1,0 +1,85 @@
+# A stand-in for OneDrive: the parts of Microsoft Graph that reading files needs.
+import json, os, re, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlparse
+root, port = sys.argv[1], int(sys.argv[2])
+import base64
+class Ids(dict):
+    def __missing__(self, k): return bytes.fromhex(k[2:]).decode() if k.startswith('D!') else {}[k]
+ids = Ids({'root': ''}); known = {}
+def quick(p):
+    st = os.stat(p); k = (p, st.st_mtime_ns, st.st_size)
+    if k not in known:
+        x = 0; n = 0
+        with open(p, 'rb') as f:
+            while b := f.read(160): x ^= int.from_bytes(b.ljust(160, b'\0'), 'little'); n += len(b)
+        c = x.to_bytes(160, 'little'); h = bytearray(21)
+        for i, v in enumerate(c):
+            bit = i * 11 % 160; w = v << (bit % 8); h[bit // 8] ^= w & 255; h[bit // 8 + 1] ^= w >> 8
+        h[0] ^= h[20]
+        for i, v in enumerate(n.to_bytes(8, 'little')): h[12 + i] ^= v
+        known[k] = base64.b64encode(bytes(h[:20])).decode()
+    return known[k]
+def item(rel):
+    p = os.path.join(root, rel); st = os.stat(p); i = 'D!' + rel.encode().hex() if rel else 'root'; ids[i] = rel
+    t = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(st.st_mtime)); par = os.path.dirname(rel)
+    o = {'id': i, 'name': os.path.basename(rel) or 'root', 'size': st.st_size, 'createdDateTime': t, 'lastModifiedDateTime': t, 'fileSystemInfo': {'createdDateTime': t, 'lastModifiedDateTime': t},
+         'parentReference': {'driveId': 'D', 'id': 'D!' + par.encode().hex() if par else 'root', 'path': '/drive/root:' + ('/' + par if par else ''), 'driveType': 'personal'}}
+    if os.path.isdir(p): o['folder'] = {'childCount': len(os.listdir(p))}
+    else: o['file'] = {'mimeType': 'video/mp4', 'hashes': {'quickXorHash': quick(p)}}
+    if not rel: o['root'] = {}
+    return o
+class H(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def log_message(self, *a): pass
+    def js(self, o, code=200):
+        b = json.dumps(o).encode(); self.send_response(code); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_HEAD(self): self.js({})
+    def do_GET(self):
+        u = unquote(urlparse(self.path).path); print(self.command, u, self.headers.get('Range'), flush=True)
+        if u.startswith('/dl/'): return self.dl(bytes.fromhex(u[6:]).decode())
+        u = u.split('/drives/D', 1)[1] if '/drives/D' in u else u
+        try:
+            if u == '': return self.js({'id': 'D', 'driveType': 'personal', 'quota': {'total': 1 << 40, 'used': 1 << 30, 'remaining': 1 << 39}})
+            if 'delta' in u: return self.js({'value': [], '@odata.deltaLink': f'http://127.0.0.1:{port}/v1.0/drives/D/root/delta?token=x'})
+            m = re.match(r'/items/([^/:]+)/children', u)
+            if m: r = ids[m[1]]; return self.js({'value': [item(os.path.join(r, n)) for n in sorted(os.listdir(os.path.join(root, r)))]})
+            m = re.match(r'/items/([^/:]+)/content', u)
+            if m:
+                self.send_response(302); self.send_header('Location', f'http://127.0.0.1:{port}/dl/{m[1]}'); self.send_header('Content-Length', '0'); self.end_headers(); return
+            m = re.match(r'/items/([^/:]+):/(.+?):?$', u) or re.match(r'/(root):/(.+?):?$', u)
+            if m: return self.js(item(os.path.join(ids[m[1]], m[2])))
+            m = re.match(r'/items/([^/:]+)$', u) or re.match(r'/(root)$', u)
+            if m: return self.js(item(ids[m[1]]))
+        except (OSError, KeyError): pass
+        self.js({'error': {'code': 'itemNotFound', 'message': 'no ' + u}}, 404)
+    def dl(self, rel):
+        p = os.path.join(root, rel); n = os.path.getsize(p); a, b = 0, n - 1
+        m = re.match(r'bytes=(\d*)-(\d*)', self.headers.get('Range') or '')
+        if m and m[1]: a = int(m[1]); b = min(int(m[2]), n - 1) if m[2] else n - 1
+        elif m: a = n - int(m[2])
+        self.send_response(206 if m else 200); self.send_header('Content-Type', 'video/mp4'); self.send_header('Content-Length', str(b - a + 1)); self.send_header('Accept-Ranges', 'bytes')
+        if m: self.send_header('Content-Range', f'bytes {a}-{b}/{n}')
+        self.end_headers()
+        with open(p, 'rb') as f:
+            f.seek(a); left = b - a + 1; sent = 0; bad = os.path.exists(root + '.bad') and a == 0
+            if bad and open(root + '.bad').read().strip() == 'once': os.remove(root + '.bad')
+            try:
+                while left > 0:
+                    d = f.read(min(1 << 18, left))
+                    if bad: d = d[:100] + bytes([d[100] ^ 1]) + d[101:]; bad = False
+                    self.wfile.write(d); sent += len(d); left -= len(d); time.sleep(float(os.environ.get('SLOW', '.01')))
+            except OSError: self.close_connection = True
+            print('SENT', rel, a, sent, flush=True)
+def _del(self):
+    u = unquote(urlparse(self.path).path); i = u.rsplit('/items/', 1)[1]; print('DELETE', i, flush=True)
+    rel = ids[i]; o = item(rel); os.makedirs(root + '.bin', exist_ok=True); os.rename(os.path.join(root, rel), os.path.join(root + '.bin', str(len(gone)))); gone[i] = (len(gone), rel, o)
+    self.send_response(204); self.end_headers()
+def _post(self):
+    n = int(self.headers.get('Content-Length') or 0); b = json.loads(self.rfile.read(n) or b'{}'); u = unquote(urlparse(self.path).path); i = u.rsplit('/items/', 1)[1].split('/')[0]; print('POST', u, b, flush=True)
+    if i not in gone or not u.endswith('/restore'): return self.js({'error': {'code': 'itemNotFound', 'message': 'gone'}}, 404)
+    k, rel, o = gone[i]; par = ids.get(b.get('parentReference', {}).get('id'), os.path.dirname(rel)); new = os.path.join(par, b.get('name') or os.path.basename(rel))
+    if os.path.exists(os.path.join(root, new)): return self.js({'error': {'code': 'nameAlreadyExists', 'message': 'exists'}}, 409)
+    os.rename(os.path.join(root + '.bin', str(k)), os.path.join(root, new)); del gone[i]; self.js(item(new))
+gone = {}; H.do_DELETE = _del; H.do_POST = _post
+ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()

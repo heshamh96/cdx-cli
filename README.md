@@ -84,6 +84,19 @@ Every path can be `account:path` or a real path inside the drive folder. Add `--
 - Moves and files to keep wait too, and continue where they were.
 - Nothing downloads during a pause. Running downloads stop, and continue where they were afterwards. Files that are online only do not open until you resume.
 - `cdx copy` does not use a paused drive.
+
+`cdx pause google:Films/trip.mp4` pauses only that download, and `cdx resume google:Films/trip.mp4` goes on where it was. Other files take its place.
+
+## Downloads
+
+- A download that breaks off goes on by itself where it was, after the internet is back, after a restart and after a crash. Progress is saved every few seconds.
+- Every finished file is compared with the checksum of the one online before it counts as being on this device. A damaged one is downloaded again.
+
+## History and trash
+
+- `cdx history` lists what was uploaded and downloaded in the last 3 days. `cdx history --days 7` keeps it for longer, up to 30 days.
+- `cdx trash` lists deleted files, and `cdx trash restore google:report.pdf` brings one back.
+- Google Drive shows its whole trash. A personal OneDrive shows what was deleted with cdx on this device. Microsoft lets no app restore files in work and school accounts, so cdx gives you the address of the recycle bin instead.
 - On Linux, deleting and renaming still happens online at once.
 
 ## Right-click menu

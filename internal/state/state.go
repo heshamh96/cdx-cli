@@ -26,9 +26,10 @@ type Account struct {
 	Autostart  bool      `json:"autostart"`
 	PausedTo   time.Time `json:"pausedTo,omitzero"` // no syncing until then; Forever: until resumed
 	Kept       []string  `json:"kept"`
-	Fetch      []string  `json:"fetch,omitempty"` // to download once, until they are here
-	Full       bool      `json:"full"`            // OneDrive: folders of other people were allowed too
-	Root       string    `json:"root,omitempty"`  // development provider only
+	Fetch      []string  `json:"fetch,omitempty"`   // to download once, until they are here
+	Resting    []string  `json:"resting,omitempty"` // downloads the user paused one by one
+	Full       bool      `json:"full"`              // OneDrive: folders of other people were allowed too
+	Root       string    `json:"root,omitempty"`    // development provider only
 }
 
 type State struct {
@@ -37,12 +38,26 @@ type State struct {
 	Parallel int   `json:"parallel,omitempty"` // files downloaded at once, 0 = usual
 	MaxDown  int64 `json:"maxDown,omitempty"`  // bytes a second, 0 = no limit
 	MaxUp    int64 `json:"maxUp,omitempty"`
+	// Days that finished uploads and downloads stay listed, 0 = usual.
+	HistoryDays int `json:"historyDays,omitempty"`
 }
 
 const (
 	usualParallel = 3
 	MostParallel  = 10
 )
+
+const (
+	UsualHistoryDays = 3
+	MostHistoryDays  = 30
+)
+
+func (s *State) DaysOfHistory() int {
+	if s.HistoryDays < 1 {
+		return UsualHistoryDays
+	}
+	return min(s.HistoryDays, MostHistoryDays)
+}
 
 // AtOnce is how many files may be downloaded at the same time.
 func (s *State) AtOnce() int {

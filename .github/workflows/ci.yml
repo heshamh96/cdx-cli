@@ -21,6 +21,8 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -yqq python3-gi # to check the file manager markers
       - run: test/e2e.sh ./cdx
       - if: runner.os == 'Linux'
+        run: test/keep.sh ./cdx # nothing is downloaded twice
+      - if: runner.os == 'Linux'
         name: Install the GNOME Files add-on
         run: | # Files and the password window are stand-ins; the install is real
           mkdir fake

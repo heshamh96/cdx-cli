@@ -128,6 +128,9 @@ func Forget(a *state.Account) (left string, err error) {
 		_ = os.Remove(a.Mountpoint)
 	}
 	_ = os.Remove(indexFile(a.Name))
+	_ = os.Remove(historyFile(a.Name))
+	_ = os.Remove(binFile(a.Name))
+	forgetChecks(a.Name)
 	// Also for a drive that never came up: macOS may know it all the same.
 	if h != "" {
 		at, err := runHelper(h, "remove", a.Name)
@@ -1446,7 +1449,7 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
 			done = x.done()
 		}
 		if err = end(done, err); x != nil {
-			if err == error(errPaused) || err == error(errCancelled) {
+			if err == error(errPaused) || err == error(errCancelled) || n.d.isCut(p) {
 				x.drop()
 			} else {
 				x.end(err)
@@ -1518,6 +1521,9 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
 	b, _ := json.Marshal(it)
 	w.Header().Set("X-Item", base64.StdEncoding.EncodeToString(b))
 	w.Header().Set("X-Ver", ver)
+	if t, sum := n.d.sumOf(ctx, o); sum != "" && o.Size() >= 0 {
+		w.Header().Set("X-Sum", t.String()+" "+sum) // checked once all of it is there
+	}
 	w.Header().Set("X-From", strconv.FormatInt(from, 10))
 	w.Header().Set("Content-Length", strconv.FormatInt(size-from, 10))
 	x.sent, opened = true, since()
@@ -1550,6 +1556,9 @@ func (n *native) why(id string) error {
 		return errCancelled
 	}
 	if _, ok := n.d.fetches.held[p]; ok {
+		return errPaused
+	}
+	if _, ok := n.d.fetches.resting[p]; ok {
 		return errPaused
 	}
 	return nil
@@ -1634,7 +1643,7 @@ func (n *native) hold(ids []string) error {
 			continue
 		}
 		at, was := n.local[id]
-		if p := n.idx.path(n.idx.get(id)); !was && (n.d.isFetching(p) || n.d.isHeld(p)) {
+		if p := n.idx.path(n.idx.get(id)); !was && (n.d.isFetching(p) || n.d.isHeld(p) || n.d.isResting(p)) {
 			continue // on its way, not here
 		}
 		if now[id] = at; !was {

@@ -382,7 +382,7 @@ func newRoot() *cobra.Command {
 	}
 	yes := false
 	del := &cobra.Command{Use: "delete <path>...", Aliases: []string{"rm"}, Short: "Delete from this device and from the cloud", Args: cobra.MinimumNArgs(1),
-		Long: "Delete files or folders from this device and from the cloud. They go to the trash of Google Drive or the recycle bin of OneDrive, where you can restore them.",
+		Long: "Delete files or folders from this device and from the cloud. They go to the trash of Google Drive or the recycle bin of OneDrive. To see and restore them: cdx trash",
 		RunE: func(c *cobra.Command, args []string) error {
 			if !yes {
 				if asJSON || !term.IsTerminal(int(os.Stdin.Fd())) {
@@ -562,7 +562,8 @@ a second, such as 2M or 500K, or off. Without flags it shows the limits.`, Args:
 		each("down", "Stop drives", "%s is stopped", service.Down),
 		each("sync", "Check for work now", "%s is checking", syncNow),
 		pauseCmd(),
-		each("resume", "Go on syncing after a pause", "%s is syncing", func(n string) error { return setPause(n, time.Time{}) }),
+		oneFile(each("resume", "Go on syncing after a pause", "%s is syncing", func(n string) error { return setPause(n, time.Time{}) }), "/unrest", "%s goes on"),
+		historyCmd(), trashCmd(),
 		pathCmd("cancel", "Cancel a download; the file stays online", simple("/cancel", "%s is no longer downloading")),
 		pathCmd("download", "Make a file or folder available offline", download("/download", "%s is being downloaded")),
 		pathCmd("keep", "Always keep a file or folder on this device", download("/keep", "%s will stay on this device")),

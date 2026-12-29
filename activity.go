@@ -41,10 +41,20 @@ func activities(args []string) ([]activityView, error) {
 	return out, nil
 }
 
+// outcome says how a transfer ended.
+func outcome(t drive.Transfer) string {
+	what := map[string]string{"up": "uploaded", "down": "downloaded"}[t.Direction]
+	if t.Error != "" {
+		what = "could not finish " + map[string]string{"up": "uploading", "down": "downloading"}[t.Direction]
+	} else if t.Partial {
+		what = fmt.Sprintf("partly downloaded (%s of %s)", size(t.Done), size(t.Size))
+	}
+	return what + " " + t.Path
+}
+
 func describe(vs []activityView) string {
 	var b strings.Builder
 	word := map[string]string{"up": "uploading", "down": "downloading"}
-	past := map[string]string{"up": "uploaded", "down": "downloaded"}
 	for _, v := range vs {
 		if !v.Running {
 			fmt.Fprintf(&b, "%s: stopped\n", v.Name)
@@ -63,6 +73,8 @@ func describe(vs []activityView) string {
 			what := word[t.Direction]
 			if t.Paused {
 				what = "paused " + what
+			} else if t.Waiting {
+				what = "waiting to go on " + what
 			}
 			fmt.Fprintf(&b, "%s: %s %s, %s of %s\n", v.Name, what, t.Path, size(t.Done), size(t.Size))
 		}
@@ -74,15 +86,8 @@ func describe(vs []activityView) string {
 		if v.Waiting > 0 {
 			fmt.Fprintf(&b, "%s: %d more waiting\n", v.Name, v.Waiting)
 		}
-		for _, t := range v.Recent {
-			what := past[t.Direction]
-			if t.Error != "" {
-				what = "could not finish " + word[t.Direction]
-			}
-			if t.Partial {
-				what = fmt.Sprintf("partly %s (%s of %s)", what, size(t.Done), size(t.Size))
-			}
-			fmt.Fprintf(&b, "%s: %s %s at %s\n", v.Name, what, t.Path, t.Ended.Local().Format("15:04"))
+		for _, t := range v.Recent[:min(len(v.Recent), 10)] {
+			fmt.Fprintf(&b, "%s: %s at %s\n", v.Name, outcome(t), t.Ended.Local().Format("15:04"))
 		}
 	}
 	return strings.TrimSuffix(b.String(), "\n")
@@ -117,7 +122,7 @@ func activityCmd() *cobra.Command {
 			// Often enough for bars that move evenly, but only while they move.
 			wait := time.Second
 			for _, v := range vs {
-				if slices.ContainsFunc(v.Transfers, func(t drive.Transfer) bool { return !t.Paused }) {
+				if slices.ContainsFunc(v.Transfers, func(t drive.Transfer) bool { return !t.Paused && !t.Waiting }) {
 					wait = 250 * time.Millisecond
 				}
 			}

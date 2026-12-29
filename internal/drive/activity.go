@@ -24,6 +24,8 @@ type Transfer struct {
 	Error     string    `json:"error,omitempty"`
 	// A download that a pause cut off, and one that Cancel can end.
 	Paused     bool `json:"paused,omitempty"`
+	Rested     bool `json:"rested,omitempty"`  // the user paused only this one
+	Waiting    bool `json:"waiting,omitempty"` // it broke off, and goes on by itself
 	Cancelable bool `json:"cancelable,omitempty"`
 	// An app read only a part of it. Done says how much is on this device.
 	Partial bool `json:"partial,omitempty"`
@@ -39,7 +41,20 @@ type Activity struct {
 	Offline   bool       `json:"offline"`
 }
 
-const recentMax = 10
+const recentMax = 50
+
+// remember writes down what was done, also when nobody looks at the activity.
+func (d *Drive) remember(ctx context.Context) {
+	var reading []Transfer
+	for ctx.Err() == nil {
+		reading = d.followReading(reading)
+		select {
+		case <-ctx.Done():
+		case <-time.After(3 * time.Second):
+		}
+	}
+	d.Activity()
+}
 
 // An app that jumps around in a video ends many transfers of one file. They
 // must not push out what else has finished.
@@ -186,6 +201,9 @@ func (d *Drive) Activity() *Activity {
 			t.Error = s.Error.Error()
 		}
 		a.Recent = append(a.Recent, t)
+	}
+	if d.history != nil {
+		a.Recent = d.history.add(a.Recent)
 	}
 	slices.SortStableFunc(a.Recent, func(x, y Transfer) int { return y.Ended.Compare(x.Ended) })
 	seen := map[string]bool{}
