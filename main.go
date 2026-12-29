@@ -91,6 +91,9 @@ func target(s string) (string, string, error) {
 			}
 		}
 	}
+	if _, err := st.Get(s); err == nil {
+		return s, "", nil
+	}
 	return "", "", fmt.Errorf("%q is not in a cdx drive; use account:path or a path inside a drive folder", s)
 }
 

@@ -415,9 +415,11 @@ func (d *Drive) walkCache(dir string, fn func(p string, m *meta)) {
 		if err != nil || e.IsDir() {
 			return nil
 		}
-		if m := readMeta(p); m != nil {
-			rel, _ := filepath.Rel(root, p)
-			fn(filepath.ToSlash(rel), m)
+		rel, _ := filepath.Rel(root, p)
+		if rel = filepath.ToSlash(rel); readMeta(p) != nil {
+			if m := d.meta(rel); m != nil {
+				fn(rel, m)
+			}
 		}
 		return nil
 	})
