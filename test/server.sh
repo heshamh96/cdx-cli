@@ -30,7 +30,7 @@ done
 [ "$(on "cat $folder/a.txt")" = hello ]
 on "echo new > $folder/b.txt; for i in \$(seq 30); do [ -f cloud/b.txt ] && exit; sleep 1; done; exit 1"
 # Killed, it comes back, although the old mount is still there.
-on 'pkill -9 -f "cdx serve srv"; sleep 1; for i in $(seq 40); do cat cdx-*/a.txt 2>/dev/null && exit; sleep 1; done; exit 1' | grep -q hello
+on 'systemctl --user kill -s KILL cdx-srv; sleep 1; for i in $(seq 40); do cat cdx-*/a.txt 2>/dev/null && exit; sleep 1; done; exit 1' | grep -q hello
 # A folder with one of its files here is marked as partly here, from the top.
 on 'mkdir -p cloud/Top/Sub && echo 1 > cloud/Top/Sub/one && echo 2 > cloud/Top/Sub/two && cdx sync srv && cdx download srv:Top/Sub/one'
 for i in $(seq 10); do on 'cdx ls srv; cdx ls srv:Top' > marks; [ "$(grep -c "^partial .*Top" marks)" = 2 ] && break; [ "$i" = 10 ] && { cat marks; exit 1; }; sleep 1; done
