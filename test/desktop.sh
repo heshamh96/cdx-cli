@@ -18,6 +18,7 @@ gsettings set org.gnome.shell enabled-extensions "['ubuntu-appindicators@ubuntu.
 gnome-shell --headless --unsafe-mode --virtual-monitor 1280x800 --wayland-display=w0 >"$O/shell.log" 2>&1 & SHELLPID=$!
 for i in $(seq 60); do sleep .5; D=$(sed -n 's/.*public X11 display \(:[0-9]*\).*/\1/p' "$O/shell.log" | head -1); [ -n "$D" ] && break; done; [ -n "$D" ] || { tail -20 "$O/shell.log"; no "no desktop"; exit 1; }
 export DISPLAY=$D WAYLAND_DISPLAY=w0 XAUTHORITY; XAUTHORITY=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth* | head -1); dbus-update-activation-environment DISPLAY XAUTHORITY WAYLAND_DISPLAY; sleep 2
+clear() { js "Main.overview.hide(); Main.messageTray.getSources().forEach(s=>s.destroy())" >/dev/null; } # GNOME starts with its overview open
 js() { gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.Eval "$1"; }
 shot() { gdbus call --session -d org.gnome.Shell.Screenshot -o /org/gnome/Shell/Screenshot -m org.gnome.Shell.Screenshot.Screenshot false false "$O/$1.png" >/dev/null; }
 wins() { js "global.get_window_actors().map(a=>{const w=a.meta_window,r=w.get_frame_rect();return [r.x,r.y,r.width,r.height].join(',')+' '+w.get_title()}).join('|')" | sed "s/^(true, '\"//;s/\"')$//" | tr '|' '\n'; }
@@ -39,7 +40,7 @@ panel() { read -r IX IY IW IH < <(icon); [ -n "${IX:-}" ] || { no "$1: no icon i
   read -r PX PY PW PH < <(wins | sed -n 's/^\([0-9]*\),\([0-9]*\),\([0-9]*\),\([0-9]*\) Cloud-Drive-X activity$/\1 \2 \3 \4/p'); [ -n "${PX:-}" ] || { no "$1: no panel"; return; }
   python3 - "$O/$1.png" "$PX" "$PY" "$PW" "$PH" <<'Y' && ok "$1: the panel is drawn" || no "$1: the panel is not drawn"
 import sys; from PIL import Image
-x,y,w,h=map(int,sys.argv[2:]); i=Image.open(sys.argv[1]).convert('RGB').crop((x,y,x+w,y+h)); n=sum(c for c,p in i.getcolors(1<<24) if min(p)>=240); print('     background', 100*n//(w*h), '%'); sys.exit(n<w*h*.5)
+x,y,w,h=map(int,sys.argv[2:]); i=Image.open(sys.argv[1]).convert('RGB').crop((x,y,x+w,y+h)); n=sum(c for c,p in i.getcolors(1<<24) if min(p)>=240); t=sum(c for c,p in i.crop((20,8,w-60,h-8)).getcolors(1<<24) if max(p)<140); print('     background', 100*n//(w*h), '%, writing', t, 'points'); sys.exit(n<w*h*.5 or t<400)
 Y
 }
 
@@ -51,7 +52,7 @@ echo '{"parallel":2,"accounts":[{"name":"one","provider":"onedrive","email":"me@
 # offer <bundle>: puts it into the place where the installed app looks for updates
 offer() { [ -d "$T/repo" ] || ostree init --mode=archive-z2 --repo="$T/repo"; flatpak build-import-bundle "$T/repo" "$1" >/dev/null 2>&1; flatpak build-update-repo "$T/repo" >/dev/null; }
 offer "$2"; flatpak remote-add --user --if-not-exists --no-gpg-verify t "file://$T/repo"; flatpak install --user -y --noninteractive t $A 2>&1 | tail -1
-$X --version; $X up one || no up; setsid nohup flatpak run $A >"$O/app1.log" 2>&1 </dev/null & sleep 10; shot 01-start; wins
+$X --version; $X up one || no up; setsid nohup flatpak run $A >"$O/app1.log" 2>&1 </dev/null & sleep 9; clear; sleep 1; shot 01-start; wins
 [ "$(apps)" = 1 ] || no "$(apps) apps"; panel_ready() { [ -n "$(icon)" ]; }; want "icon in the bar" 40 panel_ready
 
 case $1 in
