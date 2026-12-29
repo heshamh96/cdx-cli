@@ -87,13 +87,12 @@ clicks)
   at 903 178; want "resume" 6 '[[ "$(drv)" = "running going"* ]]'; sleep 1
   at 914 81; want "stop" 12 '[[ "$(drv)" = stopped* ]]'; sleep 1; shot 04-stopped
   at 914 81; want "start" 12 '[[ "$(drv)" = running* ]]'; sleep 4
-  echo "-- Activity"; at 383 169; sleep 2; shot 05-activity; F=$(act | head -1 | cut -d' ' -f1); echo "     $F"
-  at 908 259; want "pause a file" 5 'act | grep -q "$F paused"'; sleep 1.2; shot 06-file-paused
+  echo "-- Activity"; at 383 169; sleep 2; shot 05-activity; at 908 259; want "pause a file" 5 'act | grep -q paused'; F=$(act | grep paused | cut -d' ' -f1); echo "     $F"; sleep 1.2; shot 06-file-paused
   at 908 259; want "resume the same file" 5 'act | grep -q "$F going" && ! act | grep -q paused'; sleep 1.2
   at 939 259; want "cancel a file" 8 '! act | grep -q "$F"'; sleep 1; shot 07-cancelled
   echo "-- the panel"; panel 08-panel; if [ -n "${PX:-}" ]; then
-    F=$(act | head -1 | cut -d' ' -f1); hold $((PX + 298)) $((PY + 82)); want "pause a file in the panel" 5 'act | grep -q paused'; sleep 1; shot 09-panel-paused
-    hold $((PX + 298)) $((PY + 82)); want "resume it in the panel" 5 '! act | grep -q paused'; sleep 1; at 80 480; sleep 1; fi
+    hold $((PX + 298)) $((PY + 102)); want "pause a file in the panel" 5 'act | grep -q paused'; sleep 1; shot 09-panel-paused
+    hold $((PX + 298)) $((PY + 102)); want "resume it in the panel" 5 '! act | grep -q paused'; sleep 1; at 80 480; sleep 1; fi
   panel 10-panel-again; at 80 480; sleep 1; [ -z "$(wins | grep activity)" ] && ok "a click elsewhere closes the panel" || no "the panel stays"
   echo "-- Trash"; echo x > "$T/cloud/Work/gone.txt"; $X sync one >/dev/null; $X delete one:Work/gone.txt --yes >/dev/null; $X ls one:Work | grep -q gone && no "delete"
   at 465 169; sleep 2.5; shot 11-trash; at 896 295; want "restore" 8 '[ -e "$T/cloud/Work/gone.txt" ] && $X ls one:Work | grep -q gone'
@@ -114,7 +113,7 @@ Y
   want "the drive moved to $V" 90 '[ "$(drv) $(runs)" = "running going $V" ]'
   for p in $OLD; do [ -e /proc/$p ] && no "an old process stayed: $(tr '\0' ' ' < /proc/$p/cmdline)"; done; [ "$(apps)" = 1 ] && ok "one app" || no "$(apps) apps"; [ "$(panels)" = 1 ] && ok "one panel" || no "$(panels) panels"
   want "icon in the bar" 60 panel_ready; panel 05-panel; at 80 480; sleep .5
-  want "Films arrives" 90 '[ "$(st Films | cut -d" " -f1)" = local ]'; for i in one two three; do cmp "$T/cloud/Films/$i.mp4" "$HOME/cdx-m/Films/$i.mp4" || no "$i differs"; done
+  sleep 2; shot 07-folders; want "Films is still here" 90 '[ "$(st Films | cut -d" " -f1)" = local ]'; for i in one two three; do cmp "$T/cloud/Films/$i.mp4" "$HOME/cdx-m/Films/$i.mp4" || no "$i differs"; done
   [ "${UPLOAD:-1}" = 1 ] && want "the upload arrives" 90 'cmp -s "$T/up.bin" "$T/cloud/Work/up.bin"'
   [ "$(st Many | cut -d' ' -f1-2)" = "local True" ] && ok "kept files are still here" || no "Many is $(st Many)"
   echo "     downloaded $(awk '/^SENT/{n+=$4} END{printf "%.1f", n/1e6}' "$O/cloud.log") MB of 72.0 MB"

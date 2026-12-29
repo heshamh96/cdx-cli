@@ -68,6 +68,7 @@ type Drive struct {
 	streams  streams
 	kick     chan struct{}
 	whole    map[string]bool      // kept folders that are fully here; guarded by mu
+	learning map[string]time.Time // folders that were looked through, and when; guarded by mu
 	missing  map[string]time.Time // kept paths that are gone; guarded by keepMu
 	mu       sync.Mutex
 	fetches  fetches
@@ -412,17 +413,18 @@ func (d *Drive) meta(p string) *meta {
 }
 
 // complete tells whether every file in a folder is here, as far as is known
-// without asking online.
-func (d *Drive) complete(dir *vfs.Dir) bool {
-	type known struct {
+// without asking online. known is false if that needs a folder that was not
+// listed yet, such as after a restart.
+func (d *Drive) complete(dir *vfs.Dir) (all, known bool) {
+	type content struct {
 		read  time.Time
 		items map[string]vfs.Node
 	}
-	look := func(dir *vfs.Dir) (k known) {
+	look := func(dir *vfs.Dir) (k content) {
 		read, ok1 := peek[time.Time](dir, "read")
 		items, ok2 := peek[map[string]vfs.Node](dir, "items")
 		if ok1 && ok2 {
-			k = known{read, maps.Clone(items)}
+			k = content{read, maps.Clone(items)}
 		}
 		return k
 	}
@@ -430,19 +432,56 @@ func (d *Drive) complete(dir *vfs.Dir) bool {
 	mu.RLock()
 	k := look(dir)
 	mu.RUnlock()
-	if k.read.IsZero() || len(k.items) == 0 {
-		return false
+	if k.read.IsZero() {
+		return false, false
 	}
+	known = true
 	for _, n := range k.items {
 		if sub, ok := n.(*vfs.Dir); ok {
-			if !d.complete(sub) {
-				return false
+			switch all, sure := d.complete(sub); {
+			case !sure:
+				known = false
+			case !all:
+				return false, true
 			}
 		} else if s := d.fileStatus(n.Path(), n.Size()); s != "local" && s != "uploading" {
-			return false
+			return false, true
 		}
 	}
-	return true
+	return known, known
+}
+
+// learn lists the folders in p until it is clear whether all of p is here. It
+// ends at the first file that isn't, so it never walks through a whole drive.
+func (d *Drive) learn(p string) {
+	d.mu.Lock()
+	if d.learning == nil {
+		d.learning = map[string]time.Time{}
+	}
+	if time.Since(d.learning[p]) < 30*time.Second {
+		d.mu.Unlock()
+		return
+	}
+	d.learning[p] = time.Now()
+	d.mu.Unlock()
+	var all func(p string) bool
+	all = func(p string) bool {
+		infos, err := d.vfs.ReadDir(p)
+		if err != nil {
+			return false
+		}
+		var dirs []string
+		for _, i := range infos {
+			full := path.Join(p, i.Name())
+			if i.IsDir() {
+				dirs = append(dirs, full)
+			} else if s := d.fileStatus(full, i.Size()); s != "local" && s != "uploading" {
+				return false
+			}
+		}
+		return !slices.ContainsFunc(dirs, func(s string) bool { return !all(s) })
+	}
+	all(p)
 }
 
 func (d *Drive) walkCache(dir string, fn func(p string, m *meta)) {
@@ -502,10 +541,12 @@ func (d *Drive) dirStatus(p string) string {
 	return s
 }
 
-func (d *Drive) isComplete(p string) bool {
+func (d *Drive) isComplete(p string) (all, known bool) {
 	n, err := d.vfs.Stat(p)
-	dir, ok := n.(*vfs.Dir)
-	return err == nil && ok && d.complete(dir)
+	if dir, ok := n.(*vfs.Dir); err == nil && ok {
+		return d.complete(dir)
+	}
+	return false, true
 }
 
 func (d *Drive) List(p string) ([]Entry, error) {
@@ -530,13 +571,16 @@ func (d *Drive) List(p string) ([]Entry, error) {
 		base = p
 	}
 	out := make([]Entry, 0, len(infos))
+	d.learnAll(base, infos)
 	for _, i := range infos {
 		full := strings.TrimPrefix(path.Join(base, i.Name()), "./")
 		e := Entry{Path: full, Dir: i.IsDir(), ModTime: i.ModTime(), Kept: a.IsKept(full)}
 		e.Wanted = !e.Kept && a.IsFetched(full)
 		if e.Dir {
-			if e.Status = d.dirStatus(full); e.Status == "partial" && d.isComplete(full) {
-				e.Status = "local"
+			if e.Status = d.dirStatus(full); e.Status == "partial" {
+				if all, _ := d.isComplete(full); all {
+					e.Status = "local"
+				}
 			}
 		} else {
 			e.Size = i.Size()
@@ -548,6 +592,27 @@ func (d *Drive) List(p string) ([]Entry, error) {
 		out = append(out, e)
 	}
 	return sorted(out), nil
+}
+
+// learnAll finds out which of these folders are complete, where that is not known
+// yet. A slow connection holds up the list for a second at most, and only once.
+func (d *Drive) learnAll(base string, infos []os.FileInfo) {
+	var wg sync.WaitGroup
+	for _, i := range infos {
+		full := strings.TrimPrefix(path.Join(base, i.Name()), "./")
+		if !i.IsDir() || d.dirStatus(full) != "partial" {
+			continue
+		}
+		if _, known := d.isComplete(full); !known {
+			wg.Go(func() { d.learn(full) })
+		}
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+	}
 }
 
 func sorted(out []Entry) []Entry {

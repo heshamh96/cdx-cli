@@ -26,6 +26,7 @@ type fetches struct {
 	resting map[string]rested    // paused by the user, each by itself
 	cut     map[string]Transfer  // broke off, and go on by themselves
 	open    map[string]int       // files that downloads still have open, even ended ones
+	first   map[string]bool      // resumed by hand, so they don't wait for a turn
 }
 
 type fetch struct {
@@ -105,8 +106,16 @@ func (d *Drive) fetching(ctx context.Context, p string, size int64, auto bool) (
 }
 
 // turn waits until a download that nobody waits for may begin. Files that are
-// opened go first, and don't.
+// opened go first, and don't, and so does one that the user resumes: others took
+// its place meanwhile, and it would seem that the click did nothing.
 func (d *Drive) turn(ctx context.Context, p string) (leave func(), err error) {
+	d.mu.Lock()
+	first := d.fetches.first[p]
+	delete(d.fetches.first, p)
+	d.mu.Unlock()
+	if first {
+		return func() {}, nil
+	}
 	wait := func(on bool) {
 		d.mu.Lock()
 		defer d.mu.Unlock()

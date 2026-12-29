@@ -88,6 +88,7 @@ func (d *Drive) PauseFile(p string) error {
 
 // rest remembers a paused download. Callers hold the lock.
 func (d *Drive) rest(t Transfer) {
+	delete(d.fetches.first, t.Path)
 	if d.fetches.resting == nil {
 		d.fetches.resting = map[string]rested{}
 	}
@@ -111,9 +112,21 @@ func (d *Drive) ResumeFile(p string) error {
 	if len(ps) == 0 {
 		return d.Exists(p) // it goes on already
 	}
+	if one := len(ps) == 1 && ps[0] == p; one {
+		d.mu.Lock()
+		if d.fetches.first == nil {
+			d.fetches.first = map[string]bool{}
+		}
+		d.fetches.first[p] = true
+		d.mu.Unlock()
+	}
 	errs := []error{d.saveResting()}
 	for _, q := range ps {
 		errs = append(errs, d.Download(q))
+	}
+	// Until it has begun again, reports would leave it out and its row would jump.
+	for i := 0; i < 50 && d.native == nil && !d.isFetching(ps[0]) && !d.Paused(); i++ {
+		time.Sleep(10 * time.Millisecond)
 	}
 	if d.native != nil {
 		go d.native.signal() // macOS tries again what was refused
