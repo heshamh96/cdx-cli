@@ -52,7 +52,8 @@ Drives are named after the account, so several accounts are easy to tell apart a
 
 cdx does everything the Cloud-Drive-X app does, so it needs no desktop:
 
-- `cdx login google` prints an address. Open it on any phone or computer, sign in, then paste the address of the last page back into the terminal.
+- `cdx login google` prints a command and an address. Run the command (`ssh -N -L 53682:127.0.0.1:53682 you@server`) on the computer with the browser, leave it open, then open the address there and sign in. The last page says that you are signed in.
+- Without that command the last page can't be reached. Its address holds your sign-in: paste it into the terminal, where it is not shown, and send it to nobody.
 - `cdx autostart google on` starts the drive with the computer, also before anyone logs in.
 - `cdx update` replaces cdx with the newest version. `cdx up` then moves the running drives to it.
 - On Linux it needs `fuse3` (`sudo apt install fuse3`).
