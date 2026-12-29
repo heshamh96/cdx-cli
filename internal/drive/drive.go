@@ -62,6 +62,7 @@ type Drive struct {
 	missing map[string]time.Time // kept paths that are gone; guarded by keepMu
 	mu      sync.Mutex
 	fetches fetches
+	readers readers
 	running context.Context    // of Run
 	tending context.CancelFunc // interrupts the downloads of kept files
 	lastErr string
@@ -286,6 +287,9 @@ func (d *Drive) Mount(mountpoint, label string) error {
 		kind = "nfsmount" // needs no kernel extension
 	}
 	_, fn := mountlib.ResolveMountMethod(kind)
+	if own := d.mounter(); own != nil {
+		fn = own
+	}
 	if fn == nil {
 		return fmt.Errorf("mounting is not supported on %s", runtime.GOOS)
 	}

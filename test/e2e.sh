@@ -38,6 +38,35 @@ t_open_file() {
   cat <&5 | wc -c | grep -q 2999990 || fail "open file broke"
   exec 5<&-
 }
+t_look() { # Looking at a folder downloads nothing; opening and copying do.
+  [ "$(uname)" = Linux ] || return 0
+  mkdir "$CLOUD/pics"; for i in 1 2 3; do head -c 700000 /dev/urandom > "$CLOUD/pics/$i"; done
+  echo small > "$CLOUD/pics/note"; cp "$CLOUD/pics/1" "$CLOUD/pics/thumbnail.png"; head -c 20000000 /dev/urandom > "$CLOUD/pics/big"; start
+  as() { local n=$1; shift; (exec -a "$n" "$@"); }
+  for i in 1 2 3 note; do
+    as /usr/bin/nautilus head -c 4096 "$MNT/pics/$i" | cmp - <(head -c 4096 "$CLOUD/pics/$i") || fail "wrong start of $i"
+    as gdk-pixbuf-thumbnailer cat "$MNT/pics/$i" >/dev/null 2>&1 && fail "a preview could read $i"
+    as file cat "$MNT/pics/$i" | cmp - "$CLOUD/pics/$i" || fail "file read something else in $i"
+  done
+  sleep 2; [ "$(status_of pics | sort -u)" = online ] || fail "looking downloaded: $("$CDX" ls d:pics)"
+  [ -z "$(find "$CDX_HOME/cache/vfs" -type f -size +0)" ] || fail "looking left bytes on disk"
+  # A file manager that reads all of a small file may draw a preview itself. A
+  # big one it copies, and then the file is complete here.
+  as nautilus cat "$MNT/pics/1" | cmp - "$CLOUD/pics/1" || fail "a small copy is different"
+  sleep 1; [ "$(status_of pics/1)" = online ] || fail "a preview downloaded the file"
+  as nautilus cat "$MNT/pics/big" | cmp - "$CLOUD/pics/big" || fail "a big copy is different"
+  wait_for 20 '[ "$(status_of pics/big)" = local ]'
+  cmp "$MNT/pics/1" "$CLOUD/pics/1" || fail "opened differently"; wait_for 20 '[ "$(status_of pics/1)" = local ]'
+  as gdk-pixbuf-thumbnailer cat "$MNT/pics/1" | cmp - "$CLOUD/pics/1" || fail "no preview of a file that is here"
+  cat "$MNT/pics/thumbnail.png" >/dev/null || fail "open a file called thumbnail"
+  cat "$MNT/pics/note" >/dev/null; wait_for 20 '[ "$(status_of pics/note)" = local ]'
+  [ "$(status_of pics/2)" = online ] || fail "a neighbour was downloaded"
+  # Several files and folders marked at once all come.
+  mkdir -p "$CLOUD/many/in"; echo a > "$CLOUD/many/a"; echo b > "$CLOUD/many/in/b"; "$CDX" sync d >/dev/null
+  wait_for 20 '"$CDX" ls d: | grep -q many'
+  "$CDX" menu run download "$MNT/pics/2" "$MNT/pics/3" "$MNT/many" >/dev/null || fail "mark several"
+  wait_for 40 '[ "$(status_of many/in/b)$(status_of pics/2)$(status_of pics/3)" = locallocallocal ]'
+}
 t_write() {
   start; echo hello > "$MNT/n.txt" || fail write; mkdir "$MNT/dir"; echo x > "$MNT/dir/x"
   "$CDX" free d: >/dev/null || fail free
@@ -322,7 +351,7 @@ run() {
   trap '"$CDX" down d >/dev/null 2>&1' EXIT
   "t_$1"
 }
-tests=${TESTS:-"free open_file write keep rename limit restart versions delete logout signin copy migrate pause menu busy activity errors"}
+tests=${TESTS:-"free open_file look write keep rename limit restart versions delete logout signin copy migrate pause menu busy activity errors"}
 case $tests in *versions*) command -v go >/dev/null && for v in 0.1.0 0.2.0; do (cd "$HERE/.." && CGO_ENABLED=0 go build -ldflags "-X main.version=$v" -o "$BASE/cdx-$v" .) || exit 1; done ;; esac
 for t in $tests; do ( run "$t" ) > "$BASE/$t.log" 2>&1 & eval "p_$t=$!"; done
 bad=0
