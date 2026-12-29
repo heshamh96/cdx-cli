@@ -292,6 +292,9 @@ func TestNativeKeepFree(t *testing.T) {
 	defer stop()
 	go m.d.native.badges(ctx)
 	full(false)
+	if m.children("root")["e"]["part"] != true {
+		t.Fatal("a folder with one of its files here is not marked as partly here")
+	}
 	put(t, filepath.Join(m.cloud, "late"), "1")
 	log := func() string { b, _ := os.ReadFile(m.helper + ".signals"); return string(b) }
 	for { // Finder catches up

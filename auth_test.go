@@ -2,10 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/rclone/rclone/lib/oauthutil"
 )
 
 func TestFetchEmail(t *testing.T) {
@@ -40,6 +45,25 @@ func TestDriveFolder(t *testing.T) {
 	} {
 		if got, err := driveFolder(c[0], c[1], c[2]); err != nil || filepath.ToSlash(got) != c[3] {
 			t.Errorf("%v: got %q, %v", c, got, err)
+		}
+	}
+}
+
+func TestTheBrowserStillGetsAnAnswer(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want string
+	}{{nil, "You're signed in"}, {errors.New("no"), "Sign-in didn't finish"}} {
+		done := answerLate(c.err)
+		res, err := http.Get(oauthutil.RedirectURL + "?code=x&state=y")
+		if err != nil {
+			t.Skip("the port is in use:", err)
+		}
+		b, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		done()
+		if !strings.Contains(string(b), c.want) {
+			t.Errorf("%v: %s", c.err, b)
 		}
 	}
 }

@@ -573,6 +573,7 @@ type item struct {
 	Kept bool `json:"kept"`
 	Here bool `json:"here"` // may hold something to free
 	Full bool `json:"full"` // all of it is on this Mac
+	Part bool `json:"part"` // some of it is
 }
 
 func (n *native) item(k *node) item {
@@ -591,7 +592,7 @@ func (n *native) items(ks ...*node) []item {
 		_, out[i].Here = n.local[k.ID]
 		n.mu.Unlock()
 		if k.Dir {
-			out[i].Here, out[i].Full = true, k.Full
+			out[i].Here, out[i].Full, out[i].Part = true, k.Full, k.Part
 		} else {
 			out[i].Full = out[i].Here
 		}
@@ -622,7 +623,7 @@ func (n *native) lookup(ctx context.Context, p string) (*node, error) {
 
 // held counts the files in a folder that are on this Mac, and all of them. A
 // folder that was never opened counts as one missing file. Callers hold both locks.
-func (n *native) held(k *node, each func(k *node, full bool)) (here, all int) {
+func (n *native) held(k *node, each func(k *node, here, all int)) (here, all int) {
 	if !k.Dir {
 		if _, ok := n.local[k.ID]; ok {
 			here = 1
@@ -637,13 +638,13 @@ func (n *native) held(k *node, each func(k *node, full bool)) (here, all int) {
 		here, all = here+h, all+a
 	}
 	if each != nil {
-		each(k, here == all)
+		each(k, here, all)
 	}
 	return here, all
 }
 
-// badges tells macOS when folders become complete on this Mac, or stop being
-// so. It also repeats itself until macOS has asked for every change: a signal
+// badges tells macOS when folders become complete or partly complete on this
+// Mac, or stop being so. It also repeats itself until macOS has asked for every change: a signal
 // can get lost, and changes found while macOS opened a folder send none.
 func (n *native) badges(ctx context.Context) {
 	var seq int64 = -1
@@ -662,10 +663,12 @@ func (n *native) badges(ctx context.Context) {
 		var ks []*node
 		if n.idx.seq != seq || n.turn != turn {
 			turn = n.turn
-			n.held(n.idx.get(rootID), func(k *node, full bool) {
-				if k.Full != full && k.ID != rootID {
+			n.held(n.idx.get(rootID), func(k *node, here, all int) {
+				full := here == all
+				part := here > 0 && !full
+				if (k.Full != full || k.Part != part) && k.ID != rootID {
 					c := *k
-					c.Full = full
+					c.Full, c.Part = full, part
 					ks = append(ks, &c)
 				}
 			})
@@ -1072,7 +1075,7 @@ func (n *native) ask(ctx context.Context, p string, ids []string) error {
 		if err != nil || !a.IsWanted(p) {
 			return err
 		}
-		n.d.set("Downloading "+p, nil)
+		n.d.set("Downloading "+path.Base(p), nil)
 		out, err := runHelperUntil(ctx, n.helper, append([]string{"download", n.d.Name}, batch...)...)
 		n.mu.Lock()
 		for _, id := range strings.Fields(out) {

@@ -1,9 +1,11 @@
-# Marks files and folders in cdx drives: a check if on this device, a cloud if not.
+# Marks files and folders in cdx drives: a check if on this device, a hollow
+# check if some of it is, a cloud if not.
 import json, os
 from urllib.parse import quote
 from gi.repository import Gio, GLib, GObject, @FM@
 
 HOME = os.path.expanduser("~/.config/cdx")
+MARKS = {"local": "local", "uploading": "local", "partial": "partial"}
 ENTRIES = {}  # (account, folder) -> {file name: what the drive says}, also for the menu
 
 
@@ -38,7 +40,7 @@ def listing(name, folder, done):
             head, _, text = body.steal_as_bytes().get_data().partition(b"\r\n\r\n")
             entries = json.loads(text) if head.split()[1:2] == [b"200"] else None
             known = {os.path.basename(e["path"]): e for e in entries or []}
-            marks = {b: "local" if e["status"] in ("local", "uploading") else "online" for b, e in known.items()}
+            marks = {b: MARKS.get(e["status"], "online") for b, e in known.items()}
             ENTRIES[name, folder] = known
         except (GLib.Error, ValueError, KeyError, TypeError):
             marks = {}

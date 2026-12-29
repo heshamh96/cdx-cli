@@ -45,8 +45,9 @@ var nautilusMenu string
 
 // icons are the markers' pictures.
 var icons = map[string]string{
-	"online": `<circle cx="8" cy="8" r="8" fill="#fff"/><path d="M4.6 11.5a2.3 2.3 0 0 1-.2-4.6 3.4 3.4 0 0 1 6.6-.5 2.6 2.6 0 0 1 .3 5.1z" fill="none" stroke="#5f6368" stroke-width="1.4"/>`,
-	"local":  `<circle cx="8" cy="8" r="8" fill="#34a853"/><path d="M4.5 8.3 7 10.8l4.6-5" fill="none" stroke="#fff" stroke-width="1.8"/>`,
+	"online":  `<circle cx="8" cy="8" r="8" fill="#fff"/><path d="M4.6 11.5a2.3 2.3 0 0 1-.2-4.6 3.4 3.4 0 0 1 6.6-.5 2.6 2.6 0 0 1 .3 5.1z" fill="none" stroke="#5f6368" stroke-width="1.4"/>`,
+	"partial": `<circle cx="8" cy="8" r="7" fill="#fff" stroke="#34a853" stroke-width="2"/><path d="M4.9 8.3 7.1 10.5l4.1-4.5" fill="none" stroke="#34a853" stroke-width="1.8"/>`,
+	"local":   `<circle cx="8" cy="8" r="8" fill="#34a853"/><path d="M4.5 8.3 7 10.8l4.6-5" fill="none" stroke="#fff" stroke-width="1.8"/>`,
 }
 
 type file struct {

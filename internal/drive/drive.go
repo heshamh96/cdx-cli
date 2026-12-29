@@ -924,7 +924,7 @@ func (d *Drive) download(ctx context.Context, p string) error {
 	if d.renames.settle(ctx) {
 		return d.download(ctx, p) // it may be another file now
 	}
-	d.set("Downloading "+p, nil)
+	d.set("Downloading "+path.Base(p), nil)
 	if d.isFetching(p) {
 		return errTwice
 	}

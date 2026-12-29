@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"net"
 	"net/http"
 	"os"
@@ -40,7 +41,7 @@ type provider struct {
 }
 
 // signInPage is what the browser shows afterwards. It must stay on one line.
-const signInPage = `<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Cloud-Drive-X</title><body style="font:18px system-ui;max-width:32em;margin:15vh auto;padding:0 1em">{{if .OK}}<h1>You're signed in</h1><p>You can close this tab and go back to Cloud-Drive-X or your terminal.</p>{{else}}<h1>Sign-in didn't finish</h1><p>{{.Name}} {{.Description}}</p><p>Close this tab and try again.</p>{{end}}</body></html>`
+const signInPage = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Cloud-Drive-X</title><style>:root{color-scheme:light dark}body{margin:0;min-height:100vh;display:grid;place-items:center;font:16px/1.5 system-ui,sans-serif;background:light-dark(#f4f4f2,#17191a);color:light-dark(#1c1e1f,#ececea)}main{box-sizing:border-box;width:min(27rem,calc(100vw - 2rem));padding:2.5rem 2rem;text-align:center;background:light-dark(#fff,#1d1f21);border:1px solid light-dark(#dededb,#34383a);border-radius:16px}svg{width:56px;height:56px}h1{font-size:1.4rem;margin:1.1rem 0 .4rem}p{margin:0;color:light-dark(#5f6568,#a1a7aa);overflow-wrap:anywhere}p+p{margin-top:.8rem}</style></head><body><main>{{if .OK}}<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="#3b82f6"/><path d="m7 12.4 3.400 3.400 6.700-7.100" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><h1>You're signed in</h1><p>Your drive is being set up. You can close this tab and go back to Cloud-Drive-X or your terminal.</p>{{else}}<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="#c2410c"/><path d="M12 6.500v7M12 17v.1" fill="none" stroke="#fff" stroke-width="2.200" stroke-linecap="round"/></svg><h1>Sign-in didn't finish</h1><p>{{.Description}}</p><p>Close this tab and try again in Cloud-Drive-X or your terminal.</p>{{end}}</main></body></html>`
 
 const oneDriveURL = "https://graph.microsoft.com/v1.0/me/drive?$select=id,driveType"
 
@@ -153,6 +154,7 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 		}
 		_, err = config.CreateRemote(ctx, o.name, p.backend, params, opt)
 		signedIn()
+		defer answerLate(err)()
 		if err != nil {
 			config.DeleteRemote(o.name)
 			return nil, fmt.Errorf("sign-in failed: %w", err)
@@ -201,6 +203,32 @@ func login(ctx context.Context, kind string, o loginOptions) (*state.Account, er
 		return nil, err
 	}
 	return a, nil
+}
+
+// answerLate shows the page once more. rclone closes its server the moment it
+// has the answer, often before the browser has the page; browsers then ask
+// again, and would find nobody. Call done at the end of the sign-in.
+func answerLate(failed error) (done func()) {
+	l, err := net.Listen("tcp", oauthutil.RedirectURL[len("http://"):len(oauthutil.RedirectURL)-1])
+	if err != nil {
+		return func() {}
+	}
+	began := time.Now()
+	page := template.Must(template.New("page").Parse(signInPage))
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = page.Execute(w, struct {
+			OK          bool
+			Description string
+		}{failed == nil, "The answer was no, or it did not arrive."})
+	})}
+	go srv.Serve(l)
+	return func() {
+		time.Sleep(time.Until(began.Add(2 * time.Second)))
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}
 }
 
 // loginAgain renews the sign-in of an account and keeps everything else.

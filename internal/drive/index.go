@@ -30,6 +30,7 @@ type node struct {
 	Listed bool      `json:"listed"` // its children are known
 	Gone   bool      `json:"gone,omitempty"`
 	Full   bool      `json:"full"` // a folder with everything in it on this Mac
+	Part   bool      `json:"part"` // a folder with some of it on this Mac
 }
 
 // index remembers every item macOS has been told about, with a stable ID that
@@ -231,7 +232,7 @@ func (x *index) put(parent string, e entry) (*node, []*node) {
 	}
 	n := &node{ID: e.id, Parent: parent, Name: e.name, Dir: e.dir, Size: e.size, Mod: e.mod.UTC(), Ver: e.ver}
 	if old != nil {
-		n.ID, n.Listed, n.Full = old.ID, old.Listed, old.Full
+		n.ID, n.Listed, n.Full, n.Part = old.ID, old.Listed, old.Full, old.Part
 		if e.dir {
 			n.Mod = old.Mod // folder dates change with every file; not worth a sync
 		}
