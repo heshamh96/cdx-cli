@@ -128,9 +128,6 @@ func result(j *drive.Job) string {
 	if j.Unchecked > 0 {
 		fmt.Fprintf(&b, "\n%d files arrived in full, but the cloud gave no checksum to compare", j.Unchecked)
 	}
-	if j.Kept > 0 {
-		fmt.Fprintf(&b, "\n%d originals were not deleted, because they changed or their copy could not be checked", j.Kept)
-	}
 	for i, p := range j.Problems {
 		if i == 10 {
 			fmt.Fprintf(&b, "\n  ... and %d more", j.Failed-10)
@@ -169,7 +166,7 @@ func follow(id string, tty bool) (*drive.Job, error) {
 	}
 }
 
-func startMove(ctx context.Context, from, into string, recursive, del, overwrite bool) (*drive.Job, error) {
+func startMove(ctx context.Context, from, into string, recursive, overwrite bool) (*drive.Job, error) {
 	src, err := parsePlace(from)
 	if err != nil {
 		return nil, err
@@ -199,7 +196,7 @@ func startMove(ctx context.Context, from, into string, recursive, del, overwrite
 	if err := service.Up(dst.account.Name); err != nil {
 		return nil, err
 	}
-	req, err := json.Marshal(drive.Job{From: src.String(), To: dst.String(), Delete: del, Overwrite: overwrite})
+	req, err := json.Marshal(drive.Job{From: src.String(), To: dst.String(), Overwrite: overwrite})
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +205,7 @@ func startMove(ctx context.Context, from, into string, recursive, del, overwrite
 }
 
 func migrateCmd() *cobra.Command {
-	var recursive, del, overwrite, background, yes bool
+	var recursive, overwrite, background bool
 	c := &cobra.Command{Use: "migrate <file or folder> <target folder>", Short: "Move large folders between drives without using this device's disk", Args: cobra.ExactArgs(2),
 		Long: `Bring a file or folder from one drive to another, however large it is.
 
@@ -216,22 +213,10 @@ The files go straight through, without being stored on this device. It runs in
 the background: it waits when the internet is gone, and continues after a
 restart, in the middle of a file too. Every file is checked when it arrives.
 
-The originals stay, unless you add --delete-source. Then each one goes to the
-trash of its drive once its copy has been checked.`,
-		Example: "  cdx migrate -r google:Photos onedrive:Backup\n  cdx migrate -r --delete-source google:Archive onedrive:",
+The originals stay where they are. cdx never deletes them.`,
+		Example: "  cdx migrate -r google:Photos onedrive:Backup\n  cdx migrate -r google: onedrive:FromGoogle",
 		RunE: func(c *cobra.Command, args []string) error {
-			if del && !yes {
-				if asJSON || !term.IsTerminal(int(os.Stdin.Fd())) {
-					return errors.New("--delete-source deletes the originals after they arrived; add --yes to confirm")
-				}
-				fmt.Printf("Delete the originals in %s once each copy is checked? They go to the trash there. [y/N] ", args[0])
-				var answer string
-				_, _ = fmt.Scanln(&answer)
-				if a := strings.ToLower(answer); a != "y" && a != "yes" {
-					return errors.New("nothing was started")
-				}
-			}
-			j, err := startMove(c.Context(), args[0], args[1], recursive, del, overwrite)
+			j, err := startMove(c.Context(), args[0], args[1], recursive, overwrite)
 			if err != nil {
 				return err
 			}
@@ -254,10 +239,8 @@ trash of its drive once its copy has been checked.`,
 		}}
 	f := c.Flags()
 	f.BoolVarP(&recursive, "recursive", "r", false, "bring a folder and everything in it")
-	f.BoolVar(&del, "delete-source", false, "delete each original once its copy is checked")
 	f.BoolVar(&overwrite, "overwrite", false, "replace different files that have the same name")
 	f.BoolVarP(&background, "background", "b", false, "do not wait until it is finished")
-	f.BoolVarP(&yes, "yes", "y", false, "do not ask")
 
 	act := func(use, short, route, msg string) *cobra.Command {
 		return &cobra.Command{Use: use + " <id>", Short: short, Args: cobra.ExactArgs(1), RunE: func(_ *cobra.Command, args []string) error {

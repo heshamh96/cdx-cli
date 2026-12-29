@@ -1,5 +1,5 @@
 # A stand-in for OneDrive: the parts of Microsoft Graph that reading files needs.
-import json, os, re, sys, time
+import calendar, json, os, re, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 root, port = sys.argv[1], int(sys.argv[2])
@@ -29,6 +29,9 @@ def item(rel):
     else: o['file'] = {'mimeType': 'video/mp4', 'hashes': {'quickXorHash': quick(p)}}
     if not rel: o['root'] = {}
     return o
+def room():  # <root>.room holds how many bytes the drive takes in all
+    if not os.path.exists(root + '.room'): return 1 << 39
+    return int(open(root + '.room').read()) - sum(os.path.getsize(os.path.join(d, f)) for r in (root, root + '.up') for d, _, fs in os.walk(r) for f in fs)
 class H(BaseHTTPRequestHandler):
     def parse_request(self):  # with <root>.mute the cloud takes questions and says nothing
         ok = super().parse_request()
@@ -45,7 +48,7 @@ class H(BaseHTTPRequestHandler):
         if u.startswith('/dl/'): return self.dl(bytes.fromhex(u[6:]).decode())
         u = u.split('/drives/D', 1)[1] if '/drives/D' in u else u
         try:
-            if u == '': return self.js({'id': 'D', 'driveType': 'personal', 'quota': {'total': 1 << 40, 'used': 1 << 30, 'remaining': 1 << 39}})
+            if u == '': return self.js({'id': 'D', 'driveType': 'personal', 'quota': {'total': 1 << 40, 'used': 1 << 30, 'remaining': max(0, room())}})
             if 'delta' in u: return self.js({'value': [], '@odata.deltaLink': f'http://127.0.0.1:{port}/v1.0/drives/D/root/delta?token=x'})
             m = re.match(r'/items/([^/:]+)/children', u)
             if m: r = ids[m[1]]; return self.js({'value': [item(os.path.join(r, n)) for n in sorted(os.listdir(os.path.join(root, r)))]})
@@ -100,10 +103,12 @@ def _write(self, rel, at, n, last):
             d = self.rfile.read(min(1 << 16, n))
             if not d: self.close_connection = True; return False
             f.write(d); n -= len(d); time.sleep(float(os.environ.get('UPSLOW', '0')))
-    if last: os.replace(part, os.path.join(root, rel)); print('RECEIVED', rel, flush=True)
+    if last: os.replace(part, os.path.join(root, rel)); dated(rel, dates.pop(rel, {})); print('RECEIVED', rel, flush=True)
     return True
 def _put(self):
     u = unquote(urlparse(self.path).path); n = int(self.headers.get('Content-Length') or 0); print('PUT', u, self.headers.get('Content-Range'), n, flush=True)
+    if n > room():
+        self.rfile.read(n); return self.js({'error': {'code': 'quotaLimitReached', 'message': 'Insufficient Space Available'}}, 507)
     if not u.startswith('/up/'):
         rel = _name(u); return _write(self, rel, 0, n, True) and self.js(item(rel), 201)
     rel = bytes.fromhex(u[4:]).decode(); a, b, size = map(int, re.match(r'bytes (\d+)-(\d+)/(\d+)', self.headers['Content-Range']).groups())
@@ -111,15 +116,23 @@ def _put(self):
 _restore = _post
 def _post(self):
     u = unquote(urlparse(self.path).path)
+    if u.endswith('/children'):  # a new folder
+        b = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0))); rel = os.path.join(ids[u.rsplit('/items/', 1)[1].split('/')[0]], b['name']); print('MKDIR', rel, flush=True)
+        try: os.mkdir(os.path.join(root, rel))
+        except FileExistsError: return self.js({'error': {'code': 'nameAlreadyExists', 'message': 'exists'}}, 409)
+        return self.js(item(rel), 201)
     if not u.endswith('/createUploadSession'): return _restore(self)
-    self.rfile.read(int(self.headers.get('Content-Length') or 0)); print('POST', u, flush=True)
+    dates[_name(u)] = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}').get('item', {}); print('POST', u, flush=True)
     self.js({'uploadUrl': f'http://127.0.0.1:{port}/up/' + _name(u).encode().hex(), 'expirationDateTime': '2099-01-01T00:00:00Z', 'nextExpectedRanges': ['0-']})
+def dated(rel, b):
+    t = b.get('fileSystemInfo', {}).get('lastModifiedDateTime')
+    if t: t = calendar.timegm(time.strptime(t[:19], '%Y-%m-%dT%H:%M:%S')); os.utime(os.path.join(root, rel), (t, t))
 def _patch(self):
-    self.rfile.read(int(self.headers.get('Content-Length') or 0)); self.js(item(ids[re.search(r'/items/([^/:]+)', unquote(urlparse(self.path).path))[1]]))
+    b = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}'); dated(ids[re.search(r'/items/([^/:]+)', unquote(urlparse(self.path).path))[1]], b); self.js(item(ids[re.search(r'/items/([^/:]+)', unquote(urlparse(self.path).path))[1]]))
 _get = H.do_GET
 def _sessions(self):
     if not self.path.startswith('/up/'): return _get(self)
     part = os.path.join(root + '.up', self.path[4:]); self.js({'nextExpectedRanges': [f'{os.path.getsize(part) if os.path.exists(part) else 0}-']})
 H.do_PUT = _put; H.do_PATCH = _patch; H.do_GET = _sessions
-gone = {}; H.do_DELETE = _del; H.do_POST = _post
+gone = {}; dates = {}; H.do_DELETE = _del; H.do_POST = _post
 ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()

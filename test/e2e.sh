@@ -217,7 +217,7 @@ t_migrate() {
   "$CDX" migrate d:p e:in 2>&1 | grep -q "migrate -r" || fail "folder without -r"
   "$CDX" migrate -r d:p d:x 2>&1 | grep -q "same drive" || fail "same drive"
   "$CDX" migrate -r "$CLOUD/p" e: 2>&1 | grep -q "between two drives" || fail "from this computer"
-  "$CDX" migrate -r --delete-source d:p e: </dev/null 2>&1 | grep -q -- "--yes" || fail "should ask before deleting"
+  (cd "$CLOUD" && find . -type f -exec cksum {} + | sort) > "$HOMEDIR/originals"
   "$CDX" migrate -r -b d:p e:in | grep -q "background" || fail start
   "$CDX" migrate -r -b d:p e:in 2>&1 | grep -q "already exists" || fail "same move twice"
   # Killed in the middle of the large file, it goes on where it was.
@@ -245,14 +245,19 @@ t_migrate() {
   "$CDX" migrate status | grep -q "4 of 4 files" || fail "wrong count: $("$CDX" migrate status)"
   "$CDX" migrate cancel "$id" >/dev/null; [ -z "$(ls "$CDX_HOME/moves")" ] || fail "journal stayed"
   # Different files stay as they are, on both sides.
-  echo other > "$C2/in/p/1"; "$CDX" migrate -r --delete-source -y d:p e:in > "$HOMEDIR/out" 2>&1 && fail "a clash is no success"
+  echo other > "$C2/in/p/1"; "$CDX" migrate -r d:p e:in > "$HOMEDIR/out" 2>&1 && fail "a clash is no success"
   grep -q "different file with this name" "$HOMEDIR/out" || fail "no clash warning: $(cat "$HOMEDIR/out")"
   [ "$(cat "$C2/in/p/1" "$CLOUD/p/1" | tr '\n' ' ')" = "other 1 " ] || fail "LOST A DIFFERENT FILE"
-  [ ! -e "$CLOUD/p/big.bin" ] && [ ! -e "$CLOUD/p/sub" ] || fail "originals not deleted"
   cmp "$C2/in/p/sub/deep/2" <(echo 2) || fail "LOST A FILE"
-  "$CDX" migrate -y --delete-source --overwrite d:p/1 e:in/p >/dev/null || fail "one file"
-  [ "$(cat "$C2/in/p/1")" = 1 ] && [ ! -e "$CLOUD/p/1" ] || fail "single file"
+  "$CDX" migrate --overwrite d:p/1 e:in/p >/dev/null || fail "one file"
+  [ "$(cat "$C2/in/p/1")" = 1 ] || fail "single file"
   "$CDX" migrate -r -b d: e:all >/dev/null; wait_for 20 '[ "$(cat "$C2/all/f" 2>/dev/null)" = f ]' # a whole drive
+  # A move that an older version was asked to delete after: it no longer does.
+  id=$("$CDX" --json migrate -r d:p e:old | grep -o '"id": *"[^"]*"' | cut -d'"' -f4); "$CDX" migrate pause "$id" >/dev/null 2>&1; "$CDX" down e >/dev/null
+  sed -i.b 's/"state": *"[a-z]*"/"state":"paused","deleteSource":true/' "$CDX_HOME/moves/$id.json" && grep -q deleteSource "$CDX_HOME/moves/$id.json" || fail "no old move"
+  "$CDX" up e >/dev/null; "$CDX" migrate continue "$id" >/dev/null || fail "old move"; wait_for 80 'diff -r "$CLOUD/p" "$C2/old/p"'; sleep 1
+  "$CDX" migrate -r --delete-source d:p e:x >/dev/null 2>&1 && fail "the option to delete is back"
+  (cd "$CLOUD" && find . -type f -exec cksum {} + | sort) | diff "$HOMEDIR/originals" - || fail "MIGRATE CHANGED THE ORIGINALS"; [ -d "$CLOUD/p/empty" ] || fail "MIGRATE DELETED A FOLDER"
 }
 t_pause() {
   local C2="$HOMEDIR/cloud2"; mkdir -p "$C2" "$CLOUD/k"; echo o > "$CLOUD/online"; start

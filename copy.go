@@ -190,7 +190,8 @@ func copyTo(ctx context.Context, from, into string, recursive, overwrite, progre
 	if dst.account != nil && service.Running(dst.account.Name) {
 		_ = service.Call(dst.account.Name, "POST", "/refresh", dst.path, nil)
 	}
-	if cause := context.Cause(ctx); err != nil && cause != nil {
+	// rclone can end without an error when it is interrupted.
+	if cause := context.Cause(ctx); cause != nil {
 		err = cause
 	}
 	if errors.Is(err, fs.ErrorImmutableModified) {

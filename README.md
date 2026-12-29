@@ -76,7 +76,7 @@ Every path can be `account:path` or a real path inside the drive folder. Add `--
 - It runs in the background. Follow it with `cdx migrate status`, and use `pause`, `continue` and `cancel` with its number.
 - Without a connection it waits. After a restart it continues, also in the middle of a file.
 - Every file is checked with the checksum of the drive it arrives in.
-- The originals stay. With `--delete-source`, each one goes to the trash of its drive after its copy was checked. Google Docs always stay, because the copy is an Office file.
+- The originals stay. A move never deletes or changes them. Google Docs arrive as Office files.
 - Google Drive takes at most 750 GB of uploads a day. A larger move waits and continues by itself.
 
 ## Pausing

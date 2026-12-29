@@ -13,7 +13,6 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -38,12 +37,12 @@ const (
 )
 
 // Job is a move of a file or folder from one drive to another. Files go
-// through memory only, so the size of this device's disk does not matter.
+// through memory only, so the size of this device's disk does not matter. The
+// originals are only read: a move never deletes or changes them.
 type Job struct {
 	ID        string    `json:"id"`
 	From      string    `json:"from"` // account:path
 	To        string    `json:"to"`   // account:folder it goes into
-	Delete    bool      `json:"deleteSource"`
 	Overwrite bool      `json:"overwrite"`
 	State     string    `json:"state"`   // looking, moving, waiting, paused, done; stopped when its drive is not running
 	Message   string    `json:"message"` // why it waits or paused
@@ -55,7 +54,6 @@ type Job struct {
 	Problems  []Problem `json:"problems"`
 	Failed    int       `json:"failed"`
 	Unchecked int       `json:"unchecked"` // arrived whole, but the cloud gave no checksum
-	Kept      int       `json:"kept"`      // originals not deleted although asked to
 	Started   time.Time `json:"started"`
 	Ended     time.Time `json:"ended,omitzero"`
 }
@@ -231,7 +229,7 @@ func (d *Drive) launch(m *move) {
 	m.mu.Lock()
 	m.cancel, m.ended = cancel, make(chan struct{})
 	m.State, m.Message, m.note, m.Ended = "looking", "", "", time.Time{}
-	m.Problems, m.Failed, m.Unchecked, m.Kept = []Problem{}, 0, 0, 0
+	m.Problems, m.Failed, m.Unchecked = []Problem{}, 0, 0
 	m.live, m.folders, m.samples = map[*tracked]bool{}, map[string]*folder{}, nil
 	m.mu.Unlock()
 	m.save()
@@ -416,11 +414,7 @@ func (m *move) run(ctx context.Context) {
 	stop := stayAwake()
 	err := m.work(ctx)
 	stop()
-	for _, ds := range []string{m.To, m.From} {
-		if m.Delete || ds == m.To {
-			m.d.refreshOther(accountOf(ds), pathOf(ds))
-		}
-	}
+	m.d.refreshOther(accountOf(m.To), pathOf(m.To))
 	m.mu.Lock()
 	var s stopped
 	switch {
@@ -514,6 +508,9 @@ func (m *move) work(parent context.Context) (err error) {
 	if m.up = newUploader(m.dst, to.Provider, to.Root); m.up == nil {
 		return errors.New("this version of cdx can't send files to the target drive")
 	}
+	if u, ok := m.up.(*oneDriveUpload); ok && m.d.cloudAt != "" { // an organization's own address
+		u.base = m.d.cloudAt + "/drives"
+	}
 
 	files, dirs, err := m.look(ctx, single)
 	if err != nil {
@@ -563,9 +560,6 @@ func (m *move) work(parent context.Context) (err error) {
 		if _, err := m.folder(ctx, p.to); err != nil {
 			return err
 		}
-	}
-	if m.Delete {
-		m.dropFolders(ctx, dirs, single)
 	}
 	return ctx.Err()
 }
@@ -630,7 +624,7 @@ func (m *move) look(ctx context.Context, single bool) (files []moving, dirs []mo
 	for _, f := range files {
 		m.Bytes += max(0, f.o.Size())
 	}
-	// Originals that were deleted after they arrived still count.
+	// Files that arrived still count when someone deleted the original since.
 	return files, dirs, m.db.View(func(tx *bolt.Tx) error {
 		return tx.Bucket(bucketDone).ForEach(func(k, v []byte) error {
 			var x done
@@ -743,8 +737,7 @@ feed:
 	return again, clash, err
 }
 
-// one brings one file over, unless it is there already, and then deletes the
-// original if asked to.
+// one brings one file over, unless it is there already.
 func (m *move) one(ctx context.Context, f moving) error {
 	d := m.journal(f)
 	if d == nil {
@@ -757,15 +750,8 @@ func (m *move) one(ctx context.Context, f moving) error {
 			return err
 		}
 	}
-	var err error
-	if m.Delete {
-		err = m.dropSource(ctx, f, d.Checked)
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err != nil {
-		return err
-	}
 	m.FilesDone++
 	m.BytesDone += d.Size
 	if !d.Checked {
@@ -900,12 +886,6 @@ func (m *move) bring(ctx context.Context, f moving) (*done, error) {
 		same, checked := equal(ctx, f.o, old)
 		if f.o.Size() < 0 { // an export is never the same twice
 			same, checked = f.o.ModTime(ctx).Sub(old.ModTime(ctx)).Abs() <= 2*time.Second, false
-		} else if same && !checked && m.Delete {
-			// Before the original goes, be sure.
-			if same, err = m.compare(ctx, f.o, old); err != nil {
-				return nil, err
-			}
-			checked = true
 		}
 		if same {
 			return &done{Checked: checked}, nil
@@ -1199,33 +1179,6 @@ func (m *move) catchUp(ctx context.Context, o fs.Object, p *part, s *sums, size 
 	return unexpected(err)
 }
 
-// compare reads the original again and checks it against the copy.
-func (m *move) compare(ctx context.Context, o, copy fs.Object) (same bool, err error) {
-	var s *sums
-	err = m.try(ctx, func() error {
-		s = newSums()
-		in, err := o.Open(ctx)
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-		n, err := io.Copy(s, in)
-		if err == nil && n != o.Size() {
-			err = io.ErrUnexpectedEOF
-		}
-		return err
-	})
-	if err != nil {
-		return false, err
-	}
-	for _, t := range copy.Fs().Hashes().Array() {
-		if h, err := copy.Hash(ctx, t); err == nil && h != "" && s.of(t) != "" {
-			return h == s.of(t), nil
-		}
-	}
-	return false, nil
-}
-
 func unexpected(err error) error {
 	if err == io.EOF {
 		return io.ErrUnexpectedEOF
@@ -1400,55 +1353,6 @@ func offline(err error) bool {
 	var n net.Error
 	return errors.As(err, &u) || errors.As(err, &n) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed)
-}
-
-// dropSource deletes an original that is safely over. It goes to the cloud's
-// trash.
-func (m *move) dropSource(ctx context.Context, f moving, checked bool) error {
-	keep := func() error {
-		m.mu.Lock()
-		m.Kept++
-		m.mu.Unlock()
-		return nil
-	}
-	if !checked || f.o.Size() < 0 { // an Office copy does not replace a Google Doc
-		return keep()
-	}
-	var now fs.Object
-	err := m.try(ctx, func() (err error) { now, err = m.src.NewObject(ctx, f.o.Remote()); return err })
-	if errors.Is(err, fs.ErrorObjectNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if objectID(now) != objectID(f.o) || now.Size() != f.o.Size() || !now.ModTime(ctx).Equal(f.o.ModTime(ctx)) {
-		return keep()
-	}
-	return m.try(ctx, func() error {
-		err := f.o.Remove(ctx)
-		if gone(err) || errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	})
-}
-
-// dropFolders deletes the folders that are empty now. The drive itself and
-// folders with files in them stay.
-func (m *move) dropFolders(ctx context.Context, dirs []movingDir, single bool) {
-	if single {
-		return
-	}
-	sort.Slice(dirs, func(i, j int) bool { return dirs[i].from > dirs[j].from })
-	for _, d := range dirs {
-		if d.from == "" && pathOf(m.From) == "" {
-			continue
-		}
-		if es, err := m.src.List(ctx, d.from); err == nil && len(es) == 0 {
-			_ = m.src.Rmdir(ctx, d.from)
-		}
-	}
 }
 
 // dropParts tells the cloud to forget half-sent files.
