@@ -1399,8 +1399,7 @@ func (n *native) remove(ctx context.Context, k *node, recursive bool, base strin
 }
 
 // contents sends a file. Its length must be known first, so that a broken
-// connection can't look like the end of the file.
-// contents sends a file. "from" and "ver" name a part that was received before a
+// connection can't look like the end of the file. "from" and "ver" name a part that was received before a
 // break; the rest follows if the file is still the same. auto: macOS itself
 // wants it, and no person.
 func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
@@ -1476,11 +1475,11 @@ func (n *native) contents(w http.ResponseWriter, r *http.Request) (err error) {
 	}
 	hctx, over := n.hurry.begin(ctx)
 	defer over()
-	o, k, err := n.stat(hctx, k)
+	o, now, err := n.stat(hctx, k)
 	if err != nil {
-		return err
+		return err // what is deferred above still needs k
 	}
-	known = since()
+	k, known = now, since()
 	size, ver := o.Size(), url.QueryEscape(k.Ver)
 	if at, e := strconv.ParseInt(q.Get("from"), 10, 64); e == nil && at > 0 && at <= size && q.Get("ver") == ver {
 		from = at

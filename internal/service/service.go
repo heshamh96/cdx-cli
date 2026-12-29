@@ -178,6 +178,9 @@ func handler(d *drive.Drive, stop func()) http.Handler {
 	})
 	on("POST /stop", func(*http.Request, string) (any, error) {
 		time.AfterFunc(100*time.Millisecond, stop)
+		// Uploads get 30 seconds. A drive that hangs must not keep the user from
+		// stopping it; what is not sent yet is on the disk and goes up later.
+		time.AfterFunc(60*time.Second, func() { os.Exit(1) })
 		return ok, nil
 	})
 	return mux

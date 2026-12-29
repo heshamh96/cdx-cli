@@ -324,3 +324,31 @@ func TestNativeKeepFree(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// Opening a file that can't be reached must not stop the drive from answering.
+func TestNativeOpenFails(t *testing.T) {
+	m := newMac(t)
+	put(t, filepath.Join(m.cloud, "a.txt"), "hello")
+	put(t, filepath.Join(m.cloud, "b.txt"), "still here")
+	c := m.children("root")
+	if err := os.Remove(filepath.Join(m.cloud, "a.txt")); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, auto := range []string{"0", "1"} {
+			if code, r := m.call("GET", "/fp/contents", "", "id", s(c["a.txt"]["id"]), "auto", auto); code == 200 {
+				t.Error("a missing file was sent", r)
+			}
+		}
+		if r := m.ok("GET", "/fp/contents", "", "id", s(c["b.txt"]["id"])); r["raw"] != "still here" {
+			t.Error(r)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the drive hangs")
+	}
+}

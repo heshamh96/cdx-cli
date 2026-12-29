@@ -23,7 +23,6 @@ import (
 	_ "github.com/rclone/rclone/cmd/nfsmount"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
-	"github.com/rclone/rclone/fs/config/configfile"
 	"github.com/rclone/rclone/fs/rc"
 	"github.com/rclone/rclone/lib/oauthutil"
 
@@ -65,7 +64,7 @@ func initConfig() error {
 	if err := config.SetConfigPath(state.ConfigFile()); err != nil {
 		return err
 	}
-	configfile.Install()
+	config.SetData(&state.Accounts{})
 	return config.SetCacheDir(state.CacheDir())
 }
 
