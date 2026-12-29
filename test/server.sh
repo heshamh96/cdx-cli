@@ -19,10 +19,19 @@ id=$(id -u cdxsrv)
 # programs start anew.
 sudo loginctl terminate-user cdxsrv || true
 sleep 3
-sudo systemctl restart "user@$id" || {
-  systemctl status "user@$id" --no-pager || true
-  sudo journalctl --no-pager -o short-precise -n 80 "_UID=$id" + "_SYSTEMD_UNIT=user@$id.service" + "UNIT=user@$id.service"
-  sudo ps -u cdxsrv -o pid,stat,wchan:30,etime,args; sudo cat /home/cdxsrv/.config/cdx/run/srv.log; exit 1; }
+# Ubuntu 24.04 often hangs here, also without cdx: its dbus.socket and
+# gpg-agent-ssh.socket both call systemctl, and wait forever. So the second is
+# kept off, and a hang before cdx was started gets another try.
+sudo systemctl --global mask gpg-agent-ssh.socket
+for i in 1 2 3 4 5; do
+  sudo timeout 20 systemctl restart "user@$id" && break
+  echo "the user's programs did not start, try $i"
+  if [ "$i" = 5 ] || pgrep -u cdxsrv -x cdx; then
+    sudo journalctl --no-pager -o short-precise -n 80 "_UID=$id" + "UNIT=user@$id.service"
+    sudo ps -u cdxsrv -o pid,stat,wchan:30,etime,args; sudo cat /home/cdxsrv/.config/cdx/run/srv.log; exit 1
+  fi
+  sudo systemctl kill -s KILL "user@$id" || true; sleep 1; sudo systemctl reset-failed "user@$id" || true
+done
 for i in $(seq 40); do
   folder=$(sudo ls /home/cdxsrv | grep '^cdx-' || true)
   sudo grep -q " /home/cdxsrv/$folder " /proc/mounts && [ -n "$folder" ] && break
