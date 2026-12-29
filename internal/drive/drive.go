@@ -386,8 +386,9 @@ func (d *Drive) roots() (data, metaDir string) {
 }
 
 func readMeta(p string) *meta {
-	// rclone writes it in place, so it can be empty or cut off for a moment.
-	for range 100 {
+	// rclone writes it in place, so it can be empty or cut off for a moment, on
+	// a busy computer a long one. One that stays so was cut off by a crash.
+	for range 1500 {
 		b, err := os.ReadFile(p)
 		if err != nil {
 			return nil
@@ -395,6 +396,9 @@ func readMeta(p string) *meta {
 		m := &meta{}
 		if json.Unmarshal(b, m) == nil {
 			return m
+		}
+		if st, err := os.Stat(p); err != nil || time.Since(st.ModTime()) > 3*time.Second {
+			return nil
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
