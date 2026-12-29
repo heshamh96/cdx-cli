@@ -7,7 +7,7 @@
 set -u; HERE=$(cd "$(dirname "$0")" && pwd); A=net.meta_thinking.CloudDriveX; T=$HOME/cdxdesk; P=8961; O=$PWD/desktop
 if [ "${INSIDE:-}" = "" ]; then
   mkdir -p "$O" "$T/run"; chmod 700 "$T/run"; args=("$1"); shift; for f in "$@"; do args+=("$(realpath "$f")"); done
-  exec env -i INSIDE=1 PATH="$PATH" LANG=C.UTF-8 USER="$USER" HOME="$HOME" XDG_RUNTIME_DIR="$T/run" XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland LIBGL_ALWAYS_SOFTWARE=1 \
+  exec env -i INSIDE=1 PATH="$PATH" LANG=C.UTF-8 USER="$USER" HOME="$HOME" XDG_RUNTIME_DIR="$T/run" XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland LIBGL_ALWAYS_SOFTWARE="${SOFT:-1}" \
     XDG_DATA_DIRS="/usr/local/share:/usr/share:$HOME/.local/share/flatpak/exports/share" dbus-run-session -- bash "$0" "${args[@]}"
 fi
 BAD=0; no() { echo "FAIL $*"; BAD=1; }; ok() { echo "ok   $*"; }
@@ -46,7 +46,7 @@ Y
 
 # The cloud and the account
 mkdir -p "$T"/cloud/{Films,Many,Work} "$HOME/cdx-m" "$HOME/.config/cdx"; for i in one two three; do head -c 20000000 /dev/urandom > "$T/cloud/Films/$i.mp4"; done; for i in $(seq 40); do head -c 300000 /dev/urandom > "$T/cloud/Many/f $i.bin"; done; echo report > "$T/cloud/Work/report.txt"
-SLOW=.05 LAG=.2 UPSLOW=.05 python3 "$HERE/onedrive.py" "$T/cloud" $P >"$O/cloud.log" 2>&1 & CLOUD=$!
+SLOW=$([ "$1" = update ] && echo .15 || echo .05) LAG=.2 UPSLOW=.05 python3 "$HERE/onedrive.py" "$T/cloud" $P >"$O/cloud.log" 2>&1 & CLOUD=$!
 printf '[one]\ntype = onedrive\ntenant_url = http://127.0.0.1:%s\ntenant_api_version = v1.0\ndrive_id = D\ndrive_type = personal\nclient_id = x\nclient_secret = y\ntoken = {"access_token":"t","token_type":"Bearer","refresh_token":"r","expiry":"2099-01-01T00:00:00Z"}\n' $P > "$HOME/.config/cdx/accounts.conf"; chmod 600 "$HOME/.config/cdx/accounts.conf"
 echo '{"parallel":2,"accounts":[{"name":"one","provider":"onedrive","email":"me@example.com","mountpoint":"'"$HOME"'/cdx-m","cacheLimit":0,"autostart":false,"kept":[],"full":true}]}' > "$HOME/.config/cdx/state.json"
 # offer <bundle>: puts it into the place where the installed app looks for updates
@@ -72,6 +72,7 @@ if [ "$1" = update ]; then # the app looks for a new version 15 seconds after it
   WAS=$($X --version | cut -d' ' -f3); NOW=$(basename "$3" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+'); offer "$3"; newest "$NOW"
 fi
 setsid nohup flatpak run "${ENV[@]}" $A >"$O/app1.log" 2>&1 </dev/null & sleep 9; clear; sleep 1; shot 01-start; wins
+hold 60 700; sleep 1 # the mouse only exists after its first use
 [ "$(apps)" = 1 ] || no "$(apps) apps"; panel_ready() { [ -n "$(icon)" ]; }; want "icon in the bar" 40 panel_ready
 
 case $1 in
