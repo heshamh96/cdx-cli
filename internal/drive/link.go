@@ -173,6 +173,9 @@ func (d *Drive) waitToNotify() {
 		return
 	}
 	ft.ChangeNotify = func(ctx context.Context, fn func(string, fs.EntryType), every <-chan time.Duration) {
+		d.feed.mu.Lock()
+		d.feed.tell = fn
+		d.feed.mu.Unlock()
 		go func() {
 			last, ok := <-every
 			if !ok {

@@ -1,12 +1,12 @@
 # A stand-in for OneDrive: the parts of Microsoft Graph that reading files needs.
-import calendar, json, os, re, sys, time
+import calendar, json, os, re, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 root, port = sys.argv[1], int(sys.argv[2])
 import base64
 class Ids(dict):
     def __missing__(self, k): return bytes.fromhex(k[2:]).decode() if k.startswith('D!') else {}[k]
-ids = Ids({'root': ''}); known = {}
+ids = Ids({'root': ''}); known = {}; lock = threading.Lock()
 def quick(p):
     st = os.stat(p); k = (p, st.st_mtime_ns, st.st_size)
     if k not in known:
@@ -29,6 +29,34 @@ def item(rel):
     else: o['file'] = {'mimeType': 'video/mp4', 'hashes': {'quickXorHash': quick(p)}}
     if not rel: o['root'] = {}
     return o
+seen = []  # what the drive held each time somebody asked what changed
+def changes(token):
+    # Like Microsoft's for work and school: no paths, no names of deleted things,
+    # and the folders above each change. With <root>.forget it has lost the place.
+    now = {}
+    for d, ds, fs in os.walk(root):
+        for n in ds + fs:
+            r = os.path.relpath(os.path.join(d, n), root)
+            try: st = os.stat(os.path.join(root, r))
+            except OSError: continue
+            now[r] = (0 if n in ds else st.st_mtime_ns, 0 if n in ds else st.st_size)
+    old = seen[int(token)] if token.isdigit() else now; out = {}
+    def add(r, gone=False):
+        up = os.path.dirname(r)
+        if r: add(up)
+        if r in out: return
+        o = {'id': 'D!' + r.encode().hex() if r else 'ROOTID', 'parentReference': {'driveId': 'D', 'id': 'D!' + up.encode().hex() if up else 'ROOTID'}}
+        if gone: o['deleted'] = {'state': 'deleted'}
+        elif r and r not in now: return
+        else:
+            if not r: o['root'] = {}; del o['parentReference']['id']
+            o['name'] = os.path.basename(r) or 'root'; o['folder' if not r or os.path.isdir(os.path.join(root, r)) else 'file'] = {}
+        out[r] = o
+    for r in now:
+        if now[r] != old.get(r): add(r)
+    for r in old:
+        if r not in now: add(r, True)
+    seen.append(now); return list(out.values()), len(seen) - 1
 def room():  # <root>.room holds how many bytes the drive takes in all
     if not os.path.exists(root + '.room'): return 1 << 39
     return int(open(root + '.room').read()) - sum(os.path.getsize(os.path.join(d, f)) for r in (root, root + '.up') for d, _, fs in os.walk(r) for f in fs)
@@ -49,7 +77,10 @@ class H(BaseHTTPRequestHandler):
         u = u.split('/drives/D', 1)[1] if '/drives/D' in u else u
         try:
             if u == '': return self.js({'id': 'D', 'driveType': 'personal', 'quota': {'total': 1 << 40, 'used': 1 << 30, 'remaining': max(0, room())}})
-            if 'delta' in u: return self.js({'value': [], '@odata.deltaLink': f'http://127.0.0.1:{port}/v1.0/drives/D/root/delta?token=x'})
+            if 'delta' in u:
+                if os.path.exists(root + '.forget') and 'token=latest' not in self.path: os.remove(root + '.forget'); return self.js({'error': {'code': 'resyncRequired', 'message': 'Resync required.'}}, 410)
+                with lock: new, t = changes((parse_qs(urlparse(self.path).query).get('token') or [''])[0])
+                return self.js({'value': new, '@odata.deltaLink': f'http://127.0.0.1:{port}/v1.0/drives/D/root/delta?token={t}'})
             m = re.match(r'/items/([^/:]+)/children', u)
             if m: r = ids[m[1]]; return self.js({'value': [item(os.path.join(r, n)) for n in sorted(os.listdir(os.path.join(root, r)))]})
             m = re.match(r'/items/([^/:]+)/content', u)

@@ -43,6 +43,7 @@ const (
 )
 
 type Drive struct {
+	feed     feed
 	sizes    sizes
 	renames  renames
 	track    tracker

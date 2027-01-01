@@ -198,6 +198,9 @@ func (t metered) RoundTrip(req *http.Request) (*http.Response, error) {
 			if gone != nil && res.StatusCode/100 == 2 {
 				gone()
 			}
+			if isFeed(req) {
+				t.d.heard(req, res)
+			}
 			if l := t.d.lists; l != nil {
 				l.keep(req, res)
 			}

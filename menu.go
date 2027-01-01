@@ -177,7 +177,7 @@ func menuCmd() *cobra.Command {
 		if hint != "" {
 			text += "\n" + hint
 		}
-		return say(map[string]any{"menu": on, "hint": hint, "setup": strings.HasSuffix(hint, "cdx menu setup")}, "%s", text)
+		return say(map[string]any{"menu": on, "hint": hint, "setup": strings.HasSuffix(hint, "cdx menu setup"), "fixed": drive.Helper() != ""}, "%s", text)
 	}}
 	c.AddCommand(&cobra.Command{Use: "run <action> <path>...", Hidden: true, Args: cobra.MinimumNArgs(2), RunE: func(c *cobra.Command, args []string) error {
 		msg, err := menuRun(c.Context(), args[0], args[1:])
