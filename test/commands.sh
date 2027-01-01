@@ -70,6 +70,7 @@ says "update --check" "up to date|is ready" update --check
 ls "$H/cdx-b/C" >/dev/null; says "down one" "b is stopped" down b; if [ -n "${NATIVE:-}" ]; then is "its files stay in sight" 5 '[ -e "$H/cdx-b/C/note.txt" ]'; else is "its folder is empty" 5 '[ -z "$(ls "$H/cdx-b")" ]'; fi; says "logout" "signed out" logout b; is "forgets the sign-in" 1 '! grep -q "^\[b\]" "$S/accounts.conf"'; [ -s "$H/B/C/note.txt" ] && ok "files stay online" || no "LOST ONLINE FILES"
 says "down" "a is stopped" down; is "nothing runs" 5 '! pgrep -f "$C serve"'
 [ -n "${NATIVE:-}" ] && "$C" logout a >/dev/null 2>&1
+n=$(for i in 1 2 3; do mkdir -p "$H/r$i"; CDX_DEV=1 CDX_HOME=$H/names "$C" login local --root "$H/r$i" --folder "$H/n$i"; done | grep -o 'up local.*' | tr '\n' ' '); [ "$n" = "up local up local2 up local3 " ] && ok "more accounts get a number" || no "names: $n"
 echo "-- is every command and option here?"
 python3 - "$C" "$H/used" <<'PY' || bad=1
 import re, subprocess, sys
