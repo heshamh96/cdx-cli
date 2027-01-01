@@ -189,7 +189,11 @@ func block(h string) (from, size int64, ok bool) {
 func (t metered) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !t.d.link.offline() {
 		gone := t.d.deleting(req, t.send)
-		res, err := t.send(req)
+		ask := t.send
+		if l := t.d.lists; l != nil {
+			ask = func(r *http.Request) (*http.Response, error) { return l.ask(r, t.send) }
+		}
+		res, err := ask(req)
 		if err == nil {
 			if gone != nil && res.StatusCode/100 == 2 {
 				gone()

@@ -116,6 +116,8 @@ def _put(self):
 _restore = _post
 def _post(self):
     u = unquote(urlparse(self.path).path)
+    if u.endswith('/createLink'):
+        b = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}'); return self.js({'id': 'p', 'link': {'type': b.get('type'), 'scope': b.get('scope'), 'webUrl': f"https://1drv.example/{b.get('type')}/{b.get('scope')}/" + u.rsplit('/items/', 1)[1].split('/')[0]}}, 201)
     if u.endswith('/children'):  # a new folder
         b = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0))); rel = os.path.join(ids[u.rsplit('/items/', 1)[1].split('/')[0]], b['name']); print('MKDIR', rel, flush=True)
         try: os.mkdir(os.path.join(root, rel))

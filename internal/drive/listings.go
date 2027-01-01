@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +32,11 @@ type listings struct {
 	mu    sync.Mutex
 	stale map[string]bool // ids of folders with files that were just sent
 	timer *time.Timer
+	sent  map[string]bool   // the same, until their new list is here
+	late  map[string]answer // came after the old answer was used
+	show  func()            // makes the drive look at its folders again
+	shown *time.Timer
+	mute  bool // it did not answer in time, and nothing came since
 }
 
 type answer struct{ url, body string }
@@ -69,7 +75,7 @@ func openListings(name string, f fs.Fs) (*listings, error) {
 			return nil, err
 		}
 	}
-	l := &listings{db: db, dirs: dirs, save: make(chan answer, 256), stale: map[string]bool{},
+	l := &listings{db: db, dirs: dirs, save: make(chan answer, 256), stale: map[string]bool{}, sent: map[string]bool{}, late: map[string]answer{},
 		again: func(ctx context.Context, dir string) { _, _ = f.List(ctx, dir) }}
 	go l.write()
 	return l, nil
@@ -121,6 +127,13 @@ func (l *listings) keep(r *http.Request, res *http.Response) {
 		l.changed(b)
 		return
 	}
+	l.mu.Lock()
+	for id := range l.sent {
+		if about(r, id) {
+			delete(l.sent, id)
+		}
+	}
+	l.mu.Unlock()
 	select {
 	case l.save <- answer{r.URL.String(), string(b)}:
 	default: // busy; the next look at this folder saves it
@@ -156,7 +169,7 @@ func (l *listings) changed(body []byte) {
 		f.Parents = append(f.Parents, f.Parent.Drive+"#"+f.Parent.ID)
 	}
 	for _, id := range f.Parents {
-		l.stale[id] = true
+		l.stale[id], l.sent[id] = true, true
 	}
 	if len(l.stale) == 0 {
 		return
@@ -184,6 +197,125 @@ func (l *listings) relist() {
 	}
 }
 
+// patience is how long the cloud may take to answer before its last answer is
+// used. The drive would hang otherwise when the cloud says nothing.
+var patience = 4 * time.Second
+
+// about tells whether a question is about the folder with this id.
+func about(r *http.Request, id string) bool {
+	_, item, ok := strings.Cut(id, "#")
+	if !ok {
+		item = id
+	}
+	u, err := url.PathUnescape(strings.ReplaceAll(r.URL.String(), "+", " "))
+	return err != nil || strings.Contains(strings.ToLower(u), strings.ToLower(item))
+}
+
+// ask asks the cloud, or gives its last answer when it takes too long. The new
+// answer is shown when it comes.
+func (l *listings) ask(r *http.Request, send func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+	if !worthKeeping(r) {
+		return send(r)
+	}
+	at := r.URL.String()
+	l.mu.Lock()
+	a, ok := l.late[at]
+	delete(l.late, at)
+	fresh := true // a file was just sent there: the last answer lacks it
+	for id := range l.sent {
+		fresh = fresh && !about(r, id)
+	}
+	wait := patience
+	if l.mute { // don't wait as long for every folder
+		wait /= 8
+	}
+	l.mu.Unlock()
+	if ok {
+		return said(r, []byte(a.body)), nil
+	}
+	old := l.recall(r)
+	if old == nil || !fresh {
+		return send(r)
+	}
+	type reply struct {
+		res *http.Response
+		err error
+	}
+	got := make(chan reply, 1)
+	ctx, stop := context.WithCancel(context.WithoutCancel(r.Context()))
+	go func() {
+		res, err := send(r.WithContext(ctx))
+		got <- reply{res, err}
+	}()
+	after := time.NewTimer(wait)
+	defer after.Stop()
+	select {
+	case g := <-got:
+		l.hush(g.err != nil && l.muted())
+		if g.err != nil {
+			stop()
+			return g.res, g.err
+		}
+		g.res.Body = &andThen{g.res.Body, stop}
+		return g.res, nil
+	case <-r.Context().Done():
+		stop()
+		return nil, r.Context().Err()
+	case <-after.C:
+	}
+	l.hush(true)
+	go func() {
+		defer stop()
+		giveUp := time.AfterFunc(5*time.Minute, stop)
+		defer giveUp.Stop()
+		g := <-got
+		if g.err != nil {
+			return
+		}
+		defer g.res.Body.Close()
+		l.hush(false)
+		l.keep(r, g.res)
+		b, err := io.ReadAll(io.LimitReader(g.res.Body, largestAnswer))
+		if err != nil || g.res.StatusCode != http.StatusOK || len(b) == largestAnswer {
+			return
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.late[at] = answer{at, string(b)}
+		if l.show == nil {
+			return
+		}
+		if l.shown == nil {
+			l.shown = time.AfterFunc(time.Second, l.show)
+		} else {
+			l.shown.Reset(time.Second) // many can come at once
+		}
+	}()
+	return old, nil
+}
+
+func (l *listings) muted() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.mute
+}
+
+func (l *listings) hush(on bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.mute = on
+}
+
+type andThen struct {
+	io.ReadCloser
+	then func()
+}
+
+func (c *andThen) Close() error {
+	defer c.then()
+	return c.ReadCloser.Close()
+}
+
 // recall gives the last answer to a question.
 func (l *listings) recall(r *http.Request) *http.Response {
 	if !worthKeeping(r) {
@@ -197,6 +329,10 @@ func (l *listings) recall(r *http.Request) *http.Response {
 	if b == nil {
 		return nil
 	}
+	return said(r, b)
+}
+
+func said(r *http.Request, b []byte) *http.Response {
 	return &http.Response{
 		Status: "200 OK", StatusCode: http.StatusOK, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
 		Header: http.Header{"Content-Type": {"application/json"}}, ContentLength: int64(len(b)),

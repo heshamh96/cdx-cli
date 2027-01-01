@@ -142,6 +142,7 @@ type move struct {
 	up       uploader
 	db       *bolt.DB
 
+	saving  sync.Mutex // one save at a time, or a half-written job is lost
 	mu      sync.Mutex
 	Job     // guarded by mu
 	live    map[*tracked]bool
@@ -393,6 +394,8 @@ func (m *move) view() Job {
 }
 
 func (m *move) save() {
+	m.saving.Lock()
+	defer m.saving.Unlock()
 	j := m.view()
 	j.Speed = 0
 	b, err := json.MarshalIndent(j, "", "  ")
@@ -427,10 +430,12 @@ func (m *move) run(ctx context.Context) {
 		m.State, m.Ended = "done", time.Now()
 	}
 	j := m.Job
+	m.mu.Unlock()
+	m.save() // before anyone who waits goes on: a move that was ended must not come back
+	m.mu.Lock()
 	m.cancel = nil
 	close(m.ended)
 	m.mu.Unlock()
-	m.save()
 	if ctx.Err() == nil && Notify != nil {
 		what := path.Base("/" + pathOf(j.From))
 		if what == "/" {
@@ -525,8 +530,10 @@ func (m *move) work(parent context.Context) (err error) {
 	m.save()
 
 	saver, stopSaver := context.WithCancel(ctx)
-	defer stopSaver()
+	idle := make(chan struct{})
+	defer func() { stopSaver(); <-idle }()
 	go func() {
+		defer close(idle)
 		for saver.Err() == nil {
 			select {
 			case <-saver.Done():

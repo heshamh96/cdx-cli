@@ -164,6 +164,8 @@ func (d *Drive) followLink(ctx context.Context) {
 
 // waitToNotify starts asking for changes only once the cloud can be reached:
 // OneDrive's part of rclone gives up for good when its first question fails.
+// Nobody waits for that question: a drive must also start when the cloud is
+// slow, or takes questions and says nothing.
 func (d *Drive) waitToNotify() {
 	ft := d.fs.Features()
 	notify := ft.ChangeNotify
@@ -171,15 +173,14 @@ func (d *Drive) waitToNotify() {
 		return
 	}
 	ft.ChangeNotify = func(ctx context.Context, fn func(string, fs.EntryType), every <-chan time.Duration) {
-		if !d.link.offline() {
-			notify(ctx, fn, every)
-			return
-		}
 		go func() {
+			last, ok := <-every
+			if !ok {
+				return
+			}
 			d.link.mu.Lock()
 			back := d.link.back
 			d.link.mu.Unlock()
-			var last time.Duration
 			for wait := true; wait; {
 				select {
 				case t, ok := <-every:

@@ -266,3 +266,35 @@ func TestMeter(t *testing.T) {
 	}
 	<-done
 }
+
+// A pause saves the job at the same moment as the work that ends. Two writes on
+// top of each other once made a move disappear.
+func TestJobSurvivesSavingTwice(t *testing.T) {
+	t.Setenv("CDX_HOME", t.TempDir())
+	m := &move{d: &Drive{}, Job: Job{ID: "j", From: "a:", To: "b:", State: "moving", Problems: []Problem{}}}
+	m.save()
+	stop, wg := make(chan struct{}), sync.WaitGroup{}
+	for i := range 6 {
+		wg.Go(func() {
+			for n := 0; ; n++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				m.mu.Lock()
+				m.State, m.Message = "paused", strings.Repeat("x", (n*7+i*31)%200)
+				m.mu.Unlock()
+				m.save()
+			}
+		})
+	}
+	for range 400 {
+		if js, err := Jobs(); err != nil || len(js) != 1 {
+			t.Errorf("the move is gone: %v %v", js, err)
+			break
+		}
+	}
+	close(stop)
+	wg.Wait()
+}

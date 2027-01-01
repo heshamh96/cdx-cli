@@ -537,6 +537,9 @@ a second, such as 2M or 500K, or off. Without flags it shows the limits.`, Args:
 			return err
 		}
 		at := as[0].Mountpoint
+		if !service.Running(name) { // its folder is empty then, as if the files were gone
+			return fmt.Errorf("%s is not running; start it with: cdx up %s", name, name)
+		}
 		if p != "" {
 			var es []drive.Entry
 			if err := service.Call(name, "GET", "/ls", p, &es); err != nil {

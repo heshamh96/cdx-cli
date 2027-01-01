@@ -68,7 +68,7 @@ func TestOffline(t *testing.T) {
 	if err := db.Update(func(tx *bolt.Tx) error { _, err := tx.CreateBucket(answersKey); return err }); err != nil {
 		t.Fatal(err)
 	}
-	d.lists = &listings{db: db, save: make(chan answer, 9), stale: map[string]bool{}}
+	d.lists = &listings{db: db, save: make(chan answer, 9), stale: map[string]bool{}, sent: map[string]bool{}}
 	go d.lists.write()
 	get := func(p string) (string, error) {
 		res, err := web.Get("http://www.googleapis.com" + p)
@@ -136,7 +136,7 @@ func TestSentFileListed(t *testing.T) {
 	dirs.Put("work", "f1")
 	dirs.Put("home", "ABC#DEF!7")
 	listed := make(chan string, 9)
-	l := &listings{dirs: dirs, stale: map[string]bool{}, again: func(_ context.Context, dir string) { listed <- dir }}
+	l := &listings{dirs: dirs, stale: map[string]bool{}, sent: map[string]bool{}, again: func(_ context.Context, dir string) { listed <- dir }}
 	l.changed([]byte(`{"id":"x","parents":["f1"]}`))
 	l.changed([]byte(`{"id":"y","parentReference":{"driveId":"abc","id":"DEF!7"}}`))
 	l.changed([]byte(`{"id":"z","parents":["unknown"]}`))

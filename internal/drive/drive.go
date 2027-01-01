@@ -311,11 +311,20 @@ func (d *Drive) Mount(mountpoint, label string) error {
 	if d.lists, err = openListings(d.Name, d.fs); err != nil {
 		fs.Errorf(nil, "cdx: folders are not shown without the internet: %v", err)
 	}
+	if d.lists != nil {
+		d.lists.show = func() {
+			if d.vfs != nil {
+				d.relist()
+			}
+		}
+	}
 	mo, vo := mountlib.Opt, vfsOptions()
 	mo.VolumeName, mo.DeviceName = label, "cdx-"+d.Name
 	if runtime.GOOS == "darwin" {
 		// Finder would list the server, "localhost". The sidebar gets the folder.
-		mo.ExtraOptions = append(slices.Clone(mo.ExtraOptions), "nobrowse")
+		// By itself macOS would show a deleted file, and hide a new one, for up
+		// to a minute. Asking this computer again costs next to nothing.
+		mo.ExtraOptions = append(slices.Clone(mo.ExtraOptions), "nobrowse", "actimeo=1", "nonegnamecache")
 	}
 	d.mendAll()
 	d.mnt = mountlib.NewMountPoint(fn, mountpoint, d.fs, &mo, &vo)
